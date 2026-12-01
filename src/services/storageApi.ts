@@ -1,55 +1,42 @@
-import { auth } from '../lib/firebase';
 import type {
   FileAnalyticsPayload,
   FileCategory,
+  FileRecord,
   GlobalDiscoveryResponse,
   GlobalSortOption,
   OwnerPublicationItem,
-  PublicationStatus,
   PublicFileDetailsResponse,
   PublicProfilePayload,
   PublicSharePayload,
-  SharePermission,
 } from '../types/storage';
-
-async function getIdToken(): Promise<string> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('You must be signed in to perform this action.');
-  return user.getIdToken();
-}
-
-async function getOptionalIdToken(): Promise<string | null> {
-  const user = auth.currentUser;
-  if (!user) return null;
-  try {
-    return await user.getIdToken();
-  } catch {
-    return null;
-  }
-}
+import { apiFetch, getCsrfToken } from './vaultApi';
 
 export interface UploadResult {
   storageKey: string;
   size: number;
   mimeType: string;
   fileName: string;
+  file?: FileRecord;
 }
 
-const CHUNK_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MB
-const CHUNK_SIZE_BYTES = 1024 * 1024; // 1 MB
+// Direct upload <= 10 MiB; > 10 MiB uses R2 multipart upload with mandatory >= 5 MiB non-final parts
+const DIRECT_UPLOAD_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MiB
+const R2_CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // 5 MiB (Cloudflare R2 minimum part size)
 
 const ticketCache = new Map<string, { ticket: string; expiresAt: number }>();
 
 export async function uploadFileToVault(
   file: File,
   options: {
+    folderId?: string;
     onProgress: (uploadedBytes: number, totalBytes: number) => void;
     signal?: AbortSignal;
   }
 ): Promise<UploadResult> {
-  const token = await getIdToken();
+  const csrfToken = getCsrfToken();
+  const folderId = options.folderId || 'root';
 
-  if (file.size <= CHUNK_THRESHOLD_BYTES) {
+  if (file.size <= DIRECT_UPLOAD_THRESHOLD_BYTES) {
     return new Promise<UploadResult>((resolve, reject) => {
       if (options.signal?.aborted) {
         reject(new DOMException('Upload cancelled', 'AbortError'));
@@ -59,6 +46,7 @@ export async function uploadFileToVault(
       const xhr = new XMLHttpRequest();
       const formData = new FormData();
       formData.append('fileName', file.name);
+      formData.append('folderId', folderId);
       formData.append('file', file, file.name);
 
       const onAbort = () => {
@@ -69,7 +57,10 @@ export async function uploadFileToVault(
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
       xhr.open('POST', '/api/upload', true);
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      xhr.withCredentials = true;
+      if (csrfToken) {
+        xhr.setRequestHeader('X-CSRF-Token', csrfToken);
+      }
 
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable) {
@@ -92,7 +83,9 @@ export async function uploadFileToVault(
           try {
             const errJson = JSON.parse(xhr.responseText) as { error?: string };
             if (errJson.error) message = errJson.error;
-          } catch { /* ignore */ }
+          } catch {
+            // ignore
+          }
           reject(new Error(message));
         }
       };
@@ -106,17 +99,15 @@ export async function uploadFileToVault(
     });
   }
 
-  // Chunked resumable upload for files > 2 MB
-  const initRes = await fetch('/api/upload/init', {
+  // R2 Multipart Chunked Upload (> 10 MiB up to 500 MiB free-tier single-file limit)
+  const initRes = await apiFetch('/api/upload/init', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       fileName: file.name,
       mimeType: file.type || 'application/octet-stream',
       totalSize: file.size,
+      folderId,
     }),
     signal: options.signal,
   });
@@ -128,13 +119,14 @@ export async function uploadFileToVault(
 
   const { uploadId } = (await initRes.json()) as { uploadId: string };
   let offset = 0;
+  let partNumber = 1;
 
   try {
     while (offset < file.size) {
       if (options.signal?.aborted) {
         throw new DOMException('Upload cancelled', 'AbortError');
       }
-      const end = Math.min(offset + CHUNK_SIZE_BYTES, file.size);
+      const end = Math.min(offset + R2_CHUNK_SIZE_BYTES, file.size);
       const slice = file.slice(offset, end);
 
       let attempt = 0;
@@ -142,16 +134,15 @@ export async function uploadFileToVault(
       while (!chunkDone && attempt < 3) {
         attempt += 1;
         try {
-          const freshToken = await getIdToken();
-          const chunkRes = await fetch(`/api/upload/chunk/${encodeURIComponent(uploadId)}?offset=${offset}`, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              Authorization: `Bearer ${freshToken}`,
-            },
-            body: slice,
-            signal: options.signal,
-          });
+          const chunkRes = await apiFetch(
+            `/api/upload/chunk/${encodeURIComponent(uploadId)}?partNumber=${partNumber}`,
+            {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body: slice,
+              signal: options.signal,
+            }
+          );
           if (!chunkRes.ok) {
             const err = (await chunkRes.json().catch(() => ({}))) as { error?: string };
             throw new Error(err.error || `Chunk upload failed (${chunkRes.status})`);
@@ -165,15 +156,12 @@ export async function uploadFileToVault(
       }
 
       offset = end;
+      partNumber += 1;
       options.onProgress(offset, file.size);
     }
 
-    const freshToken = await getIdToken();
-    const completeRes = await fetch(`/api/upload/complete/${encodeURIComponent(uploadId)}`, {
+    const completeRes = await apiFetch(`/api/upload/complete/${encodeURIComponent(uploadId)}`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${freshToken}`,
-      },
       signal: options.signal,
     });
 
@@ -184,14 +172,9 @@ export async function uploadFileToVault(
 
     return (await completeRes.json()) as UploadResult;
   } catch (err) {
-    // Cleanup partial upload on cancel or error
-    try {
-      const freshToken = await getIdToken();
-      await fetch(`/api/upload/cancel/${encodeURIComponent(uploadId)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${freshToken}` },
-      });
-    } catch { /* ignore cleanup errors */ }
+    await apiFetch(`/api/upload/cancel/${encodeURIComponent(uploadId)}`, {
+      method: 'DELETE',
+    }).catch(() => undefined);
     throw err;
   }
 }
@@ -209,13 +192,9 @@ export async function getSignedStreamUrl(
   if (cached && cached.expiresAt > Date.now() + 15_000) {
     ticket = cached.ticket;
   } else {
-    const token = await getIdToken();
-    const res = await fetch('/api/files/ticket', {
+    const res = await apiFetch('/api/files/ticket', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ storageKey, fileName, mimeType }),
     });
     if (!res.ok) {
@@ -253,13 +232,9 @@ export async function downloadZipArchive(
   items: Array<{ storageKey: string; name: string }>,
   archiveName: string
 ): Promise<void> {
-  const token = await getIdToken();
-  const res = await fetch('/api/files/zip-ticket', {
+  const res = await apiFetch('/api/files/zip-ticket', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ items, archiveName }),
   });
   if (!res.ok) {
@@ -270,111 +245,8 @@ export async function downloadZipArchive(
   triggerDownloadUrl(`/api/files/zip?ticket=${encodeURIComponent(ticket)}`, archiveName);
 }
 
-export async function renameBlobMetaOnServer(
-  storageKey: string,
-  fileName: string,
-  category?: FileCategory
-): Promise<void> {
-  const token = await getIdToken();
-  const res = await fetch(`/api/files/${encodeURIComponent(storageKey)}/meta`, {
-    method: 'PATCH',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ fileName, category }),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to rename file on server.');
-  }
-}
-
-export async function copyBlobOnServer(sourceStorageKey: string, fileName: string): Promise<string> {
-  const token = await getIdToken();
-  const res = await fetch('/api/files/copy-blob', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify({ sourceStorageKey, fileName }),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to copy file object.');
-  }
-  const data = (await res.json()) as { storageKey: string };
-  return data.storageKey;
-}
-
-export async function deleteBlobOnServer(storageKey: string): Promise<void> {
-  const token = await getIdToken();
-  const res = await fetch(`/api/files/${encodeURIComponent(storageKey)}`, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to remove file from cloud storage.');
-  }
-}
-
-export async function syncShareToServer(payload: {
-  shareToken: string;
-  resourceType: 'file' | 'folder' | 'collection';
-  resourceId: string;
-  title: string;
-  permission: SharePermission;
-  enabled: boolean;
-  expiresAt: string;
-  items: Array<{
-    fileId: string;
-    storageKey: string;
-    name: string;
-    mimeType: string;
-    size: number;
-    extension: string;
-    category: FileCategory;
-  }>;
-}): Promise<void> {
-  const token = await getIdToken();
-  const res = await fetch('/api/shares', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to publish share configuration.');
-  }
-}
-
-export async function revokeShareOnServer(shareToken: string): Promise<void> {
-  const token = await getIdToken();
-  await fetch(`/api/shares/${encodeURIComponent(shareToken)}`, {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-}
-
-export async function purgeUserVaultOnServer(): Promise<void> {
-  const token = await getIdToken();
-  const res = await fetch('/api/account/vault', {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to purge cloud vault files.');
-  }
-}
-
 export async function fetchPublicShare(shareToken: string): Promise<PublicSharePayload> {
-  const res = await fetch(`/api/public/share/${encodeURIComponent(shareToken)}`);
+  const res = await apiFetch(`/api/public/share/${encodeURIComponent(shareToken)}`, { method: 'GET' });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error || 'Shared resource unavailable.');
@@ -386,74 +258,8 @@ export async function fetchPublicShare(shareToken: string): Promise<PublicShareP
 // GLOBAL PUBLIC DISCOVERY, PUBLICATIONS, ANALYTICS, PROFILES & REPORTING
 // ============================================================================
 
-export async function syncPublicationOnServer(payload: {
-  fileId: string;
-  storageKey: string;
-  name: string;
-  extension: string;
-  mimeType: string;
-  category: FileCategory;
-  size: number;
-  description: string;
-  publicationStatus: PublicationStatus;
-  allowDownload: boolean;
-  passwordAction: 'keep' | 'set' | 'remove';
-  password?: string;
-  publisherDisplayName?: string;
-  publisherPhotoURL?: string;
-}): Promise<{ publication: OwnerPublicationItem }> {
-  const token = await getIdToken();
-  const res = await fetch('/api/publications/sync', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to update publication settings.');
-  }
-  return (await res.json()) as { publication: OwnerPublicationItem };
-}
-
-export async function bulkUpdatePublicationsOnServer(payload: {
-  items: Array<{
-    fileId: string;
-    storageKey: string;
-    name: string;
-    extension: string;
-    mimeType: string;
-    category: FileCategory;
-  }>;
-  publicationStatus: PublicationStatus;
-  allowDownload?: boolean;
-  passwordAction?: 'keep' | 'remove';
-  publisherDisplayName?: string;
-  publisherPhotoURL?: string;
-}): Promise<{ updatedCount: number }> {
-  const token = await getIdToken();
-  const res = await fetch('/api/publications/bulk-status', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to update publication statuses.');
-  }
-  return (await res.json()) as { updatedCount: number };
-}
-
 export async function fetchMyPublications(): Promise<OwnerPublicationItem[]> {
-  const token = await getIdToken();
-  const res = await fetch('/api/publications/mine', {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const res = await apiFetch('/api/publications/mine', { method: 'GET' });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error || 'Failed to load your publications.');
@@ -463,10 +269,7 @@ export async function fetchMyPublications(): Promise<OwnerPublicationItem[]> {
 }
 
 export async function fetchFileAnalytics(fileId: string): Promise<FileAnalyticsPayload> {
-  const token = await getIdToken();
-  const res = await fetch(`/api/publications/${encodeURIComponent(fileId)}/analytics`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const res = await apiFetch(`/api/publications/${encodeURIComponent(fileId)}/analytics`, { method: 'GET' });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error || 'Failed to load file analytics.');
@@ -490,7 +293,7 @@ export async function fetchGlobalDiscovery(params: {
   if (params.limit) sp.set('limit', String(params.limit));
   if (params.includeDiscovery) sp.set('includeDiscovery', '1');
 
-  const res = await fetch(`/api/global/files?${sp.toString()}`);
+  const res = await apiFetch(`/api/global/files?${sp.toString()}`, { method: 'GET' });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error || 'Failed to load Global files.');
@@ -500,7 +303,7 @@ export async function fetchGlobalDiscovery(params: {
 
 export async function fetchGlobalSuggestions(q: string): Promise<string[]> {
   if (!q.trim()) return [];
-  const res = await fetch(`/api/global/suggestions?q=${encodeURIComponent(q.trim())}`);
+  const res = await apiFetch(`/api/global/suggestions?q=${encodeURIComponent(q.trim())}`, { method: 'GET' });
   if (!res.ok) return [];
   const data = (await res.json()) as { suggestions?: string[] };
   return data.suggestions || [];
@@ -512,7 +315,10 @@ export async function fetchPublicFileDetails(
 ): Promise<PublicFileDetailsResponse> {
   const headers: Record<string, string> = {};
   if (unlockToken) headers['x-unlock-token'] = unlockToken;
-  const res = await fetch(`/api/public/files/${encodeURIComponent(fileId)}`, { headers });
+  const res = await apiFetch(`/api/public/files/${encodeURIComponent(fileId)}`, {
+    method: 'GET',
+    headers,
+  });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error || 'File unavailable or private.');
@@ -524,7 +330,7 @@ export async function unlockProtectedPublicFile(
   fileId: string,
   password: string
 ): Promise<{ unlocked: boolean; unlockToken: string; streamUrl: string; downloadUrl: string | null }> {
-  const res = await fetch(`/api/public/files/${encodeURIComponent(fileId)}/unlock`, {
+  const res = await apiFetch(`/api/public/files/${encodeURIComponent(fileId)}/unlock`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ password }),
@@ -545,11 +351,9 @@ export async function recordPublicFileView(
   fileId: string,
   unlockToken?: string | null
 ): Promise<{ viewCount: number; downloadCount: number } | null> {
-  const token = await getOptionalIdToken();
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
   if (unlockToken) headers['x-unlock-token'] = unlockToken;
-  const res = await fetch(`/api/public/files/${encodeURIComponent(fileId)}/view`, {
+  const res = await apiFetch(`/api/public/files/${encodeURIComponent(fileId)}/view`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ unlockToken: unlockToken || '' }),
@@ -563,12 +367,9 @@ export async function reportPublicFile(
   reason: string,
   details: string
 ): Promise<{ reported: boolean; reportId: string }> {
-  const token = await getOptionalIdToken();
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`/api/public/files/${encodeURIComponent(fileId)}/report`, {
+  const res = await apiFetch(`/api/public/files/${encodeURIComponent(fileId)}/report`, {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ reason, details }),
   });
   if (!res.ok) {
@@ -578,38 +379,13 @@ export async function reportPublicFile(
   return (await res.json()) as { reported: boolean; reportId: string };
 }
 
-export async function updatePublicPublisherProfileOnServer(payload: {
-  username: string;
-  displayName: string;
-  photoURL: string;
-  bio: string;
-  discoverable: boolean;
-}): Promise<{ profile: PublicProfilePayload['profile'] }> {
-  const token = await getIdToken();
-  const res = await fetch('/api/profiles/public', {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to update public profile.');
-  }
-  return (await res.json()) as { profile: PublicProfilePayload['profile'] };
-}
-
 export async function fetchPublicPublisherProfile(identifier: string): Promise<PublicProfilePayload> {
-  const token = await getOptionalIdToken();
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`/api/public/profiles/${encodeURIComponent(identifier)}`, { headers });
+  const res = await apiFetch(`/api/public/profiles/${encodeURIComponent(identifier)}`, {
+    method: 'GET',
+  });
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error || 'Publisher profile unavailable.');
   }
   return (await res.json()) as PublicProfilePayload;
 }
-

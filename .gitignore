@@ -7,4 +7,5 @@ coverage/
 .env*
 !.env.example
 storage_vault/
-
+.wrangler/
+.dev.vars

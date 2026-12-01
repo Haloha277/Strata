@@ -14,7 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { getShareUrl } from '../lib/fileUtils';
-import { createOrUpdateShareLink, revokeAndDeleteShare } from '../services/firestoreService';
+import { createOrUpdateShareLink, revokeAndDeleteShare } from '../services/vaultApi';
 import type { FileRecord, ShareLinkRecord, SharePermission } from '../types/storage';
 
 interface ShareModalProps {

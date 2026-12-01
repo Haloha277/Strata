@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, sendEmailVerification, signOut, type User } from 'firebase/auth';
-import { Cloud, MailWarning, Moon, RefreshCw, Sun, Upload } from 'lucide-react';
+import { Cloud, Moon, Sun, Upload } from 'lucide-react';
 import { ActionModalsWrapper } from './components/ActionModalsWrapper';
 import { AuthView } from './components/AuthView';
 import { BottomDock } from './components/BottomDock';
@@ -26,34 +25,32 @@ import { ShareModal } from './components/ShareModal';
 import { ToastContainer } from './components/ToastContainer';
 import { UploadQueueDrawer } from './components/UploadQueueDrawer';
 import { generateId, getPublicFileUrl, getShareUrl } from './lib/fileUtils';
-import { auth } from './lib/firebase';
 import { getDictionary } from './lib/i18n';
 import {
   bulkUpdateFilePublicationStatus,
   copyFilesBatch,
   copyFolderCascade,
-  createFileRecord,
   createFolderRecord,
   createOrUpdateShareLink,
+  DEFAULT_FREE_QUOTA_BYTES,
   deleteAccountDataAndVault,
   deleteFilesBatch,
   deleteFolderCascade,
-  ensureUserProfile,
+  fetchCurrentSession,
+  fetchVaultState,
+  logoutAccount,
   moveFilesBatch,
   moveFolderRecord,
   renameFileRecord,
   renameFolderRecord,
   revokeAndDeleteShare,
-  subscribeUserFiles,
-  subscribeUserFolders,
-  subscribeUserShares,
   toggleFavoriteFilesBatch,
   touchFileLastAccessed,
   updateFilePublicationSettings,
   updateUserPreferences,
   updateUserProfileInfo,
   updateUserPublicProfileSettings,
-} from './services/firestoreService';
+} from './services/vaultApi';
 import {
   downloadSingleFile,
   downloadZipArchive,
@@ -118,7 +115,6 @@ export default function App() {
     extractPublicProfileFromPath(window.location.pathname)
   );
   const [authReady, setAuthReady] = useState(false);
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
 
   const [folders, setFolders] = useState<FolderRecord[]>([]);
@@ -208,64 +204,68 @@ export default function App() {
     }
   }, [profile?.theme]);
 
-  // Firebase Auth listener
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
-      if (!user) {
-        setProfile(null);
-        setFolders([]);
-        setFiles([]);
-        setShares([]);
-        setSelectedIds(new Set());
-      }
-    });
-    return () => unsub();
+  const refreshVaultState = useCallback(async () => {
+    try {
+      const state = await fetchVaultState();
+      setProfile(state.profile);
+      setFolders(state.folders);
+      setFiles(state.files);
+      setShares(state.shares);
+      setDataError(null);
+    } catch (err) {
+      setDataError(err instanceof Error ? err.message : 'Failed to synchronize vault state.');
+    }
   }, []);
 
-  // Load profile + real-time Firestore subscriptions when authenticated
+  // Hydrate HTTP-only session cookie on startup
   useEffect(() => {
-    if (!firebaseUser) return;
     let active = true;
-    setDataError(null);
-
-    void ensureUserProfile(firebaseUser)
-      .then((p) => {
-        if (active) setProfile(p);
+    void fetchCurrentSession()
+      .then((res) => {
+        if (!active) return;
+        setProfile(res.user);
+        setAuthReady(true);
       })
-      .catch((err) => {
-        if (active) setDataError(err instanceof Error ? err.message : 'Failed to load user profile.');
+      .catch(() => {
+        if (!active) return;
+        setProfile(null);
+        setAuthReady(true);
       });
-
-    const unsubFolders = subscribeUserFolders(
-      firebaseUser.uid,
-      (list) => setFolders(list),
-      (err) => setDataError(err.message)
-    );
-    const unsubFiles = subscribeUserFiles(
-      firebaseUser.uid,
-      (list) => setFiles(list),
-      (err) => setDataError(err.message)
-    );
-    const unsubShares = subscribeUserShares(
-      firebaseUser.uid,
-      (list) => setShares(list),
-      (err) => setDataError(err.message)
-    );
-
     return () => {
       active = false;
-      unsubFolders();
-      unsubFiles();
-      unsubShares();
     };
-  }, [firebaseUser]);
+  }, []);
+
+  // Load vault state when authenticated + sync on tab focus / periodic interval
+  const currentUid = profile?.uid || null;
+  useEffect(() => {
+    if (!currentUid) {
+      setFolders([]);
+      setFiles([]);
+      setShares([]);
+      setSelectedIds(new Set());
+      return;
+    }
+
+    void refreshVaultState();
+    const onFocus = () => {
+      void refreshVaultState();
+    };
+    window.addEventListener('focus', onFocus);
+    const timer = window.setInterval(() => {
+      void refreshVaultState();
+    }, 30_000);
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(timer);
+    };
+  }, [currentUid, refreshVaultState]);
 
   // Execute a single upload task cleanly
   const runUploadTask = useCallback(
     async (task: UploadTask) => {
-      if (!firebaseUser) return;
+      if (!profile) return;
       const controller = new AbortController();
 
       setUploadTasks((prev) =>
@@ -277,7 +277,8 @@ export default function App() {
       );
 
       try {
-        const result = await uploadFileToVault(task.file, {
+        await uploadFileToVault(task.file, {
+          folderId: task.folderId || 'root',
           signal: controller.signal,
           onProgress: (uploadedBytes, totalBytes) => {
             const pct = totalBytes > 0 ? Math.min(99, Math.round((uploadedBytes / totalBytes) * 100)) : 99;
@@ -295,14 +296,7 @@ export default function App() {
           )
         );
 
-        await createFileRecord({
-          ownerId: firebaseUser.uid,
-          folderId: task.folderId || 'root',
-          name: result.fileName || task.fileName,
-          mimeType: result.mimeType || task.file.type || 'application/octet-stream',
-          size: result.size,
-          storageKey: result.storageKey,
-        });
+        await refreshVaultState();
 
         setUploadTasks((prev) =>
           prev.map((t) =>
@@ -327,16 +321,12 @@ export default function App() {
         pushToast('error', `Upload failed: ${task.fileName}`, message);
       }
     },
-    [firebaseUser, pushToast]
+    [profile, pushToast, refreshVaultState]
   );
 
   const enqueueFiles = useCallback(
     async (incoming: Array<{ file: File; folderId: string }>) => {
-      if (!firebaseUser) return;
-      if (!firebaseUser.emailVerified) {
-        pushToast('error', 'Email verification required', 'Please verify your email address before uploading files.');
-        return;
-      }
+      if (!profile) return;
 
       const newTasks: UploadTask[] = incoming.map(({ file, folderId }) => ({
         localId: generateId('up'),
@@ -361,11 +351,11 @@ export default function App() {
       });
       await Promise.all(workers);
     },
-    [firebaseUser, pushToast, runUploadTask]
+    [profile, runUploadTask]
   );
 
   const handleStandardFileUpload = async (fileList: FileList | File[], targetFolderId?: string) => {
-    if (!firebaseUser) return;
+    if (!profile) return;
     const arr = Array.from(fileList);
     if (arr.length === 0) return;
 
@@ -389,7 +379,7 @@ export default function App() {
             if (existing) {
               parent = existing.id;
             } else {
-              const created = await createFolderRecord(firebaseUser.uid, seg, parent);
+              const created = await createFolderRecord(profile.uid, seg, parent);
               parent = created.id;
             }
             folderCache.set(pathKey, parent);
@@ -405,7 +395,7 @@ export default function App() {
   };
 
   const handleDropEntries = async (dataTransfer: DataTransfer, targetFolderId: string) => {
-    if (!firebaseUser) return;
+    if (!profile) return;
     const dtItems = Array.from(dataTransfer.items || []);
     const entries = dtItems
       .map((item) => item.webkitGetAsEntry?.())
@@ -428,7 +418,7 @@ export default function App() {
       } else if (entry.isDirectory) {
         const dirEntry = entry as FileSystemDirectoryEntry;
         const existing = folders.find((f) => f.parentId === parentFolderId && f.name === entry.name);
-        const created = existing || (await createFolderRecord(firebaseUser.uid, entry.name, parentFolderId));
+        const created = existing || (await createFolderRecord(profile.uid, entry.name, parentFolderId));
         const reader = dirEntry.createReader();
         const readAll = async (): Promise<FileSystemEntry[]> => {
           const all: FileSystemEntry[] = [];
@@ -479,7 +469,7 @@ export default function App() {
   };
 
   const handleFileAction = async (action: FileActionType, file: FileRecord) => {
-    if (!firebaseUser) return;
+    if (!profile) return;
     try {
       if (action === 'open') {
         openFilePreview(file, files.filter((f) => f.folderId === file.folderId));
@@ -506,7 +496,7 @@ export default function App() {
         const token =
           existingShare?.shareToken ||
           (await createOrUpdateShareLink({
-            ownerId: firebaseUser.uid,
+            ownerId: profile.uid,
             existingToken: file.shareToken || undefined,
             resourceType: 'file',
             resourceId: file.id,
@@ -516,6 +506,7 @@ export default function App() {
             expiresAt: '',
             files: [file],
           }));
+        if (!existingShare) await refreshVaultState();
         const url = getShareUrl(token);
         await navigator.clipboard.writeText(url);
         pushToast('success', 'Share link copied', url);
@@ -533,6 +524,7 @@ export default function App() {
         setModalState({ type: 'fileInfo', file });
       } else if (action === 'favorite') {
         await toggleFavoriteFilesBatch([file], !file.isFavorite);
+        await refreshVaultState();
         pushToast(
           'success',
           file.isFavorite ? 'Removed from favorites' : 'Added to favorites',
@@ -644,7 +636,7 @@ export default function App() {
       }
 
       // Owner actions
-      if (!firebaseUser || card.ownerId !== firebaseUser.uid) {
+      if (!profile || card.ownerId !== profile.uid) {
         pushToast('error', 'Unauthorized', 'Only the file owner can perform this action.');
         return;
       }
@@ -674,9 +666,10 @@ export default function App() {
           publicationStatus: 'private',
           allowDownload: owned.allowDownload ?? true,
           passwordAction: 'keep',
-          publisherDisplayName: profile?.displayName || firebaseUser.displayName || 'Creator',
-          publisherPhotoURL: profile?.photoURL || firebaseUser.photoURL || '',
+          publisherDisplayName: profile.displayName || 'Creator',
+          publisherPhotoURL: profile.photoURL || '',
         });
+        await refreshVaultState();
         setPubRefreshSignal((n) => n + 1);
         pushToast('success', 'File unpublished', `${owned.name} is now Private.`);
       } else if (action === 'delete') {
@@ -688,7 +681,7 @@ export default function App() {
   };
 
   const handleFolderAction = async (action: FolderActionType, folder: FolderRecord) => {
-    if (!firebaseUser) return;
+    if (!profile) return;
     try {
       if (action === 'open') {
         setCurrentFolderId(folder.id);
@@ -724,7 +717,7 @@ export default function App() {
         const token =
           folder.shareToken ||
           (await createOrUpdateShareLink({
-            ownerId: firebaseUser.uid,
+            ownerId: profile.uid,
             resourceType: 'folder',
             resourceId: folder.id,
             title: folder.name,
@@ -733,6 +726,7 @@ export default function App() {
             expiresAt: '',
             files: nested,
           }));
+        if (!folder.shareToken) await refreshVaultState();
         const url = getShareUrl(token);
         await navigator.clipboard.writeText(url);
         pushToast('success', 'Folder link copied', url);
@@ -772,7 +766,7 @@ export default function App() {
   const selectedFiles = files.filter((f) => selectedIds.has(f.id));
 
   const handleBulkAction = async (action: BulkActionType) => {
-    if (!firebaseUser || selectedFiles.length === 0) return;
+    if (!profile || selectedFiles.length === 0) return;
     try {
       if (action === 'open') {
         openFilePreview(selectedFiles[0], selectedFiles);
@@ -810,6 +804,7 @@ export default function App() {
       } else if (action === 'favorite') {
         const allFav = selectedFiles.every((f) => f.isFavorite);
         await toggleFavoriteFilesBatch(selectedFiles, !allFav);
+        await refreshVaultState();
         pushToast(
           'success',
           allFav ? 'Removed from favorites' : 'Added to favorites',
@@ -844,7 +839,7 @@ export default function App() {
       <ErrorBoundary>
         <PublicFileDetailsView
           fileId={standaloneFileId}
-          currentUserUid={firebaseUser?.uid}
+          currentUserUid={profile?.uid}
           standalone
           onCloseOrBack={() => {
             window.history.pushState({}, '', '/');
@@ -866,7 +861,7 @@ export default function App() {
           }}
           onReport={(fileId, fileName) => setReportModal({ fileId, fileName })}
           onManageAsOwner={
-            firebaseUser
+            profile
               ? (fid, act) => {
                   window.history.pushState({}, '', '/');
                   setStandaloneFileId(null);
@@ -936,24 +931,21 @@ export default function App() {
     );
   }
 
-  if (!firebaseUser) {
+  if (!profile) {
     return (
       <ErrorBoundary>
-        <AuthView />
+        <AuthView
+          onAuthenticated={({ user }) => {
+            setProfile(user);
+          }}
+        />
       </ErrorBoundary>
     );
   }
 
-  const activeProfile: UserProfile = profile || {
-    uid: firebaseUser.uid,
-    email: firebaseUser.email || '',
-    displayName: firebaseUser.displayName || 'Vault User',
-    photoURL: firebaseUser.photoURL || '',
-    theme: 'system',
-    language: 'en',
-    storageQuotaBytes: 10 * 1024 * 1024 * 1024,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+  const activeProfile: UserProfile = {
+    ...profile,
+    storageQuotaBytes: profile.storageQuotaBytes || DEFAULT_FREE_QUOTA_BYTES,
   };
 
   const dict = getDictionary(activeProfile.language);
@@ -1012,7 +1004,7 @@ export default function App() {
                 onClick={() => {
                   const nextTheme: ThemeMode = isCurrentlyDark ? 'light' : 'dark';
                   setProfile((p) => (p ? { ...p, theme: nextTheme } : p));
-                  void updateUserPreferences(firebaseUser.uid, nextTheme, activeProfile.language);
+                  void updateUserPreferences(activeProfile.uid, nextTheme, activeProfile.language);
                 }}
                 className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
               >
@@ -1033,44 +1025,6 @@ export default function App() {
 
         {/* Main Content Canvas */}
         <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-          {!firebaseUser.emailVerified && (
-            <div className="mb-6 rounded-2xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <MailWarning className="h-5 w-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                <div className="text-xs text-amber-900 dark:text-amber-200">
-                  <p className="font-semibold">Verify your email address to enable cloud writes</p>
-                  <p className="mt-0.5 opacity-90">
-                    Check your inbox for a Firebase verification link, then click Refresh Status.
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() =>
-                    void sendEmailVerification(firebaseUser)
-                      .then(() => pushToast('success', 'Verification email sent'))
-                      .catch((e) => pushToast('error', 'Failed to send email', e.message))
-                  }
-                  className="rounded-xl border border-amber-300 dark:border-amber-700 px-3 py-1.5 text-xs font-medium text-amber-900 dark:text-amber-100 hover:bg-amber-100 dark:hover:bg-amber-900/40"
-                >
-                  Resend Email
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void firebaseUser.reload().then(() => {
-                      setFirebaseUser({ ...firebaseUser } as User);
-                    })
-                  }
-                  className="inline-flex items-center gap-1 rounded-xl bg-amber-600 text-white px-3 py-1.5 text-xs font-medium hover:bg-amber-700"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  Refresh Status
-                </button>
-              </div>
-            </div>
-          )}
 
           {dataError && (
             <div className="mb-6 rounded-2xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 p-4 text-xs text-red-700 dark:text-red-300">
@@ -1147,6 +1101,7 @@ export default function App() {
                   publisherDisplayName: activeProfile.displayName,
                   publisherPhotoURL: activeProfile.photoURL,
                 });
+                await refreshVaultState();
                 setPubRefreshSignal((n) => n + 1);
                 pushToast(
                   'success',
@@ -1156,6 +1111,7 @@ export default function App() {
               }}
               onBulkDeletePublications={async (targetFiles) => {
                 await deleteFilesBatch(targetFiles);
+                await refreshVaultState();
                 setPubRefreshSignal((n) => n + 1);
                 pushToast('success', 'Deleted published files', `${targetFiles.length} file(s) deleted.`);
               }}
@@ -1168,7 +1124,7 @@ export default function App() {
 
           {activeTab === 'global' && (
             <GlobalView
-              currentUserUid={firebaseUser.uid}
+              currentUserUid={activeProfile.uid}
               refreshSignal={pubRefreshSignal}
               onOpenDetails={(file) =>
                 setPublicDetailsModal({ fileId: file.fileId, initialFile: file })
@@ -1200,7 +1156,10 @@ export default function App() {
               }}
               onRevokeShare={(share) => {
                 void revokeAndDeleteShare(share)
-                  .then(() => pushToast('success', 'Share link revoked'))
+                  .then(() => {
+                    void refreshVaultState();
+                    pushToast('success', 'Share link revoked');
+                  })
                   .catch((e) => pushToast('error', 'Failed to revoke link', e.message));
               }}
               onGoToFiles={() => setActiveTab('files')}
@@ -1223,15 +1182,14 @@ export default function App() {
               profile={activeProfile}
               files={files}
               folderCount={folders.length}
-              emailVerified={firebaseUser.emailVerified}
               onUpdateProfile={async (name) => {
-                await updateUserProfileInfo(firebaseUser.uid, name, activeProfile.photoURL);
-                setProfile((p) => (p ? { ...p, displayName: name } : p));
+                const updated = await updateUserProfileInfo(activeProfile.uid, name, activeProfile.photoURL);
+                setProfile(updated);
                 pushToast('success', 'Profile updated');
               }}
               onUpdatePublicProfile={async (data) => {
                 const updated = await updateUserPublicProfileSettings({
-                  uid: firebaseUser.uid,
+                  uid: activeProfile.uid,
                   displayName: data.displayName,
                   username: data.username,
                   bio: data.bio,
@@ -1255,21 +1213,23 @@ export default function App() {
               onViewPublicProfile={(identifier) => setPublisherProfileModal(identifier)}
               onChangePreferences={async (theme, language) => {
                 setProfile((p) => (p ? { ...p, theme, language } : p));
-                await updateUserPreferences(firebaseUser.uid, theme, language);
+                await updateUserPreferences(activeProfile.uid, theme, language);
                 pushToast('success', 'Preferences saved');
               }}
               onSignOut={async () => {
-                await signOut(auth);
+                await logoutAccount();
+                setProfile(null);
               }}
               onDeleteAccount={async () => {
                 try {
-                  await deleteAccountDataAndVault(firebaseUser, folders, files, shares);
+                  await deleteAccountDataAndVault();
+                  setProfile(null);
                   pushToast('success', 'Account permanently deleted');
                 } catch (err) {
                   pushToast(
                     'error',
-                    'Re-authentication required',
-                    err instanceof Error ? err.message : 'Sign out and sign back in before deleting your account.'
+                    'Failed to delete account',
+                    err instanceof Error ? err.message : 'Unexpected error'
                   );
                 }
               }}
@@ -1345,14 +1305,20 @@ export default function App() {
         {/* Sharing Modal */}
         {shareModalState && (
           <ShareModal
-            ownerId={firebaseUser.uid}
+            ownerId={activeProfile.uid}
             resourceType={shareModalState.resourceType}
             resourceId={shareModalState.resourceId}
             title={shareModalState.title}
             files={shareModalState.files}
             existingShare={shareModalState.existingShare}
-            onClose={() => setShareModalState(null)}
-            onSuccess={(msg) => pushToast('success', msg)}
+            onClose={() => {
+              setShareModalState(null);
+              void refreshVaultState();
+            }}
+            onSuccess={(msg) => {
+              pushToast('success', msg);
+              void refreshVaultState();
+            }}
             onError={(msg) => pushToast('error', 'Sharing error', msg)}
           />
         )}
@@ -1376,6 +1342,7 @@ export default function App() {
                 publisherDisplayName: activeProfile.displayName,
                 publisherPhotoURL: activeProfile.photoURL,
               });
+              await refreshVaultState();
               setPubRefreshSignal((n) => n + 1);
               pushToast(
                 'success',
@@ -1391,7 +1358,7 @@ export default function App() {
           <PublicFileDetailsView
             fileId={publicDetailsModal.fileId}
             initialFile={publicDetailsModal.initialFile}
-            currentUserUid={firebaseUser.uid}
+            currentUserUid={activeProfile.uid}
             onCloseOrBack={() => setPublicDetailsModal(null)}
             onOpenPreview={(file, resolveStreamUrl, allowDownload) => {
               setPreviewState({
@@ -1456,27 +1423,49 @@ export default function App() {
           modalState={modalState}
           folders={folders}
           allFiles={files}
-          ownerId={firebaseUser.uid}
+          ownerId={activeProfile.uid}
           onClose={() => setModalState({ type: 'none' })}
           onClearSelection={() => setSelectedIds(new Set())}
           onToast={pushToast}
           actions={{
-            createFolderRecord,
+            createFolderRecord: async (ownerId, name, parentId, color) => {
+              const created = await createFolderRecord(ownerId, name, parentId, color);
+              await refreshVaultState();
+              return created;
+            },
             renameFileRecord: async (file, newName) => {
               await renameFileRecord(file, newName);
+              await refreshVaultState();
               setPubRefreshSignal((n) => n + 1);
             },
-            renameFolderRecord,
-            moveFilesBatch,
-            copyFilesBatch,
-            moveFolderRecord,
-            copyFolderCascade,
+            renameFolderRecord: async (folderId, name, color, existingColor) => {
+              await renameFolderRecord(folderId, name, color, existingColor);
+              await refreshVaultState();
+            },
+            moveFilesBatch: async (fileIds, targetFolderId) => {
+              await moveFilesBatch(fileIds, targetFolderId);
+              await refreshVaultState();
+            },
+            copyFilesBatch: async (ownerId, targetFiles, targetFolderId) => {
+              await copyFilesBatch(ownerId, targetFiles, targetFolderId);
+              await refreshVaultState();
+            },
+            moveFolderRecord: async (folderId, targetParentId) => {
+              await moveFolderRecord(folderId, targetParentId);
+              await refreshVaultState();
+            },
+            copyFolderCascade: async (ownerId, sourceFolder, targetParentId) => {
+              await copyFolderCascade(ownerId, sourceFolder, targetParentId);
+              await refreshVaultState();
+            },
             deleteFilesBatch: async (targetFiles) => {
               await deleteFilesBatch(targetFiles);
+              await refreshVaultState();
               setPubRefreshSignal((n) => n + 1);
             },
-            deleteFolderCascade: async (folder, allFld, allFl) => {
-              await deleteFolderCascade(folder, allFld, allFl);
+            deleteFolderCascade: async (folder) => {
+              await deleteFolderCascade(folder);
+              await refreshVaultState();
               setPubRefreshSignal((n) => n + 1);
             },
           }}

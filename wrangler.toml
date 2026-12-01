@@ -1,0 +1,18 @@
+name = "stratavault"
+pages_build_output_dir = "dist"
+compatibility_date = "2025-03-01"
+
+[vars]
+STORAGE_LIMIT_BYTES = "9663676416"
+MAX_FILE_SIZE_BYTES = "524288000"
+MAX_DIRECT_UPLOAD_BYTES = "99614720"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "stratavault-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "VAULT_BUCKET"
+bucket_name = "stratavault-vault"

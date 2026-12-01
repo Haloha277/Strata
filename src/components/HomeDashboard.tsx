@@ -72,7 +72,7 @@ export function HomeDashboard({
       : dict.home.greetingEvening;
 
   const totalUsed = files.reduce((acc, f) => acc + f.size, 0);
-  const quota = profile.storageQuotaBytes || 10 * 1024 * 1024 * 1024;
+  const quota = profile.storageQuotaBytes || 9 * 1024 * 1024 * 1024;
   const available = Math.max(0, quota - totalUsed);
   const usedPct = Math.min(100, (totalUsed / quota) * 100);
 

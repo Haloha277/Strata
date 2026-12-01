@@ -22,7 +22,6 @@ interface ProfileSettingsViewProps {
   profile: UserProfile;
   files: FileRecord[];
   folderCount: number;
-  emailVerified: boolean;
   onUpdateProfile: (displayName: string) => Promise<void>;
   onUpdatePublicProfile: (data: {
     displayName: string;
@@ -40,7 +39,6 @@ export function ProfileSettingsView({
   profile,
   files,
   folderCount,
-  emailVerified,
   onUpdateProfile,
   onUpdatePublicProfile,
   onViewPublicProfile,
@@ -69,7 +67,7 @@ export function ProfileSettingsView({
   const [deleting, setDeleting] = useState(false);
 
   const usedBytes = files.reduce((acc, f) => acc + f.size, 0);
-  const quotaBytes = profile.storageQuotaBytes || 10 * 1024 * 1024 * 1024;
+  const quotaBytes = profile.storageQuotaBytes || 9 * 1024 * 1024 * 1024;
   const pct = Math.min(100, (usedBytes / quotaBytes) * 100);
   const publicProfileUrl = getPublisherProfileUrl(username.trim() || profile.uid);
 
@@ -407,19 +405,19 @@ export function ProfileSettingsView({
             <UserCheck className="h-4 w-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
             <div>
               <p className="font-medium text-slate-900 dark:text-slate-100">
-                Identity Verification: {emailVerified ? 'Verified' : 'Pending Verification'}
+                HTTP-Only Session &amp; CSRF Protection
               </p>
               <p className="mt-0.5">
-                All private uploads, previews, and downloads require cryptographic Firebase ID token verification.
+                Sessions use SHA-256 hashed HTTP-only cookies, PBKDF2 password verification, and per-session CSRF tokens.
               </p>
             </div>
           </div>
           <div className="rounded-xl border border-slate-100 dark:border-slate-800 p-3.5 flex items-start gap-2.5">
             <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
             <div>
-              <p className="font-medium text-slate-900 dark:text-slate-100">Owner-Scoped Vault Isolation</p>
+              <p className="font-medium text-slate-900 dark:text-slate-100">9 GB Zero-Cost Vault Guard</p>
               <p className="mt-0.5">
-                Database records and server storage directories are strictly isolated per authenticated user ID.
+                Database metadata in D1 and objects in R2 are strictly owner-scoped and capped below free-tier limits.
               </p>
             </div>
           </div>
