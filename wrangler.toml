@@ -10,7 +10,7 @@ MAX_DIRECT_UPLOAD_BYTES = "99614720"
 [[d1_databases]]
 binding = "DB"
 database_name = "stratavault-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "c6ca4521-f1e0-42b7-a50e-cb4a75222852"
 migrations_dir = "migrations"
 
 [[r2_buckets]]
