@@ -7,11 +7,10 @@ import {
   getStorageUsageSnapshot,
   MAX_ZIP_FILES,
   MAX_ZIP_TOTAL_BYTES,
-  R2_MULTIPART_MAX_PART_BYTES,
+  D1_CHUNK_SIZE_BYTES,
 } from './limits';
 import type { FileCategoryType, WorkerEnv } from './types';
 import {
-  buildR2Key,
   classifyCategory,
   errorResponse,
   getExtension,
@@ -152,28 +151,69 @@ function isShareExpired(expiresAt: string): boolean {
   return !Number.isNaN(ts) && ts < Date.now();
 }
 
-export async function streamR2ObjectWithRange(
+// =========================================================================
+// D1 CHUNK STORAGE HELPERS
+// =========================================================================
+
+export async function storeFileChunks(db: WorkerEnv['DB'], fileId: string, fullBuffer: Uint8Array): Promise<void> {
+  const totalChunks = Math.ceil(fullBuffer.length / D1_CHUNK_SIZE_BYTES) || 1;
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * D1_CHUNK_SIZE_BYTES;
+    const end = Math.min(fullBuffer.length, start + D1_CHUNK_SIZE_BYTES);
+    const chunkBytes = fullBuffer.subarray(start, end);
+    const chunkId = generateId('chk');
+    await db
+      .prepare('INSERT INTO file_chunks (id, file_id, chunk_index, chunk_data) VALUES (?, ?, ?, ?)')
+      .bind(chunkId, fileId, i, chunkBytes)
+      .run();
+  }
+}
+
+export async function readFullFileBuffer(db: WorkerEnv['DB'], fileId: string): Promise<Uint8Array> {
+  const res = await db
+    .prepare('SELECT chunk_data FROM file_chunks WHERE file_id = ? ORDER BY chunk_index ASC')
+    .bind(fileId)
+    .all<{ chunk_data: ArrayBuffer | Uint8Array }>();
+  const rows = res.results || [];
+  if (rows.length === 0) return new Uint8Array(0);
+  const buffers = rows.map((r) =>
+    r.chunk_data instanceof Uint8Array ? r.chunk_data : new Uint8Array(r.chunk_data)
+  );
+  let totalLen = 0;
+  for (const b of buffers) totalLen += b.length;
+  const combined = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const b of buffers) {
+    combined.set(b, offset);
+    offset += b.length;
+  }
+  return combined;
+}
+
+export async function streamD1FileWithRange(
   request: Request,
-  env: WorkerEnv,
-  r2Key: string,
+  db: WorkerEnv['DB'],
+  fileId: string,
   fileName: string,
   mimeType: string,
   asAttachment: boolean,
   options?: { noStore?: boolean }
 ): Promise<Response> {
-  const meta = await env.VAULT_BUCKET.head(r2Key);
-  if (!meta) {
-    return errorResponse('File object not found in cloud storage.', 404);
+  const fileRow = await db.prepare('SELECT size FROM files WHERE id = ?').bind(fileId).first<{ size: number }>();
+  if (!fileRow) {
+    return errorResponse('File record not found.', 404);
   }
 
-  const totalSize = Number(meta.size || 0);
+  const totalSize = Number(fileRow.size || 0);
+  const fullBuf = await readFullFileBuffer(db, fileId);
+
   const safeName = sanitizeFileName(fileName);
   const encodedName = encodeURIComponent(safeName);
   const dispositionType = asAttachment ? 'attachment' : 'inline';
 
   const baseHeaders = new Headers({
     'Accept-Ranges': 'bytes',
-    'Content-Type': mimeType || meta.httpMetadata?.contentType || 'application/octet-stream',
+    'Content-Type': mimeType || 'application/octet-stream',
     'Content-Disposition': `${dispositionType}; filename="${safeName.replace(/"/g, '')}"; filename*=UTF-8''${encodedName}`,
     'Cache-Control': options?.noStore ? 'no-store, no-cache, must-revalidate' : 'private, max-age=60',
     'X-Content-Type-Options': 'nosniff',
@@ -194,29 +234,20 @@ export async function streamR2ObjectWithRange(
 
   if (parsedRange && !parsedRange.invalid) {
     const length = parsedRange.end - parsedRange.start + 1;
-    const obj = await env.VAULT_BUCKET.get(r2Key, {
-      range: { offset: parsedRange.start, length },
-    });
-    if (!obj) {
-      return errorResponse('File object not found in cloud storage.', 404);
-    }
+    const sliced = fullBuf.subarray(parsedRange.start, parsedRange.end + 1);
     baseHeaders.set('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`);
     baseHeaders.set('Content-Length', String(length));
-    return new Response(obj.body, { status: 206, headers: baseHeaders });
+    return new Response(sliced as unknown as BodyInit, { status: 206, headers: baseHeaders });
   }
 
-  const obj = await env.VAULT_BUCKET.get(r2Key);
-  if (!obj) {
-    return errorResponse('File object not found in cloud storage.', 404);
-  }
   baseHeaders.set('Content-Length', String(totalSize));
-  return new Response(obj.body, { status: 200, headers: baseHeaders });
+  return new Response(fullBuf as unknown as BodyInit, { status: 200, headers: baseHeaders });
 }
 
 async function generateBoundedZipResponse(
   env: WorkerEnv,
   archiveName: string,
-  entries: Array<{ ownerId: string; storageKey: string; name: string; size?: number }>
+  entries: Array<{ fileId: string; name: string; size?: number }>
 ): Promise<Response> {
   if (entries.length === 0) {
     return errorResponse('No files available to package into ZIP.', 400);
@@ -235,23 +266,19 @@ async function generateBoundedZipResponse(
   for (const entry of entries) {
     if (typeof entry.size === 'number' && runningTotal + entry.size > MAX_ZIP_TOTAL_BYTES) {
       return errorResponse(
-        `Combined ZIP size exceeds the ${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MB free-tier Worker limit. Please download large files individually.`,
+        `Combined ZIP size exceeds the ${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MB free-tier limit. Please download large files individually.`,
         413
       );
     }
-    const r2Key = buildR2Key(entry.ownerId, entry.storageKey);
-    const obj = await env.VAULT_BUCKET.get(r2Key);
-    if (!obj) continue;
-
-    runningTotal += Number(obj.size || 0);
+    const bytes = await readFullFileBuffer(env.DB, entry.fileId);
+    runningTotal += bytes.length;
     if (runningTotal > MAX_ZIP_TOTAL_BYTES) {
       return errorResponse(
-        `Combined ZIP size exceeds the ${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MB free-tier Worker limit. Please download large files individually.`,
+        `Combined ZIP size exceeds the ${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MB free-tier limit. Please download large files individually.`,
         413
       );
     }
 
-    const bytes = new Uint8Array(await obj.arrayBuffer());
     const baseName = sanitizeFileName(entry.name);
     const lower = baseName.toLowerCase();
     const count = usedNames.get(lower) || 0;
@@ -268,10 +295,9 @@ async function generateBoundedZipResponse(
   }
 
   if (Object.keys(zipInput).length === 0) {
-    return errorResponse('Selected files could not be read from cloud storage.', 404);
+    return errorResponse('Selected files could not be read from storage.', 404);
   }
 
-  // level: 0 (STORE) avoids exceeding Cloudflare Free-tier 10ms CPU limit
   const zipped = zipSync(zipInput, { level: 0 });
   const safeArchive = sanitizeFileName(archiveName.endsWith('.zip') ? archiveName : `${archiveName}.zip`);
 
@@ -408,7 +434,6 @@ export async function handleUpdateFolder(request: Request, env: WorkerEnv, folde
       if (!folderMap.has(body.parentId)) {
         return errorResponse('Destination folder not found.', 404);
       }
-      // Prevent cycle by walking up from target parent
       let cursor: string | undefined = body.parentId;
       while (cursor && cursor !== 'root') {
         if (cursor === folderId) {
@@ -477,7 +502,7 @@ export async function handleCopyFolderCascade(request: Request, env: WorkerEnv, 
   const requiredBytes = filesToCopy.reduce((acc, f) => acc + Number(f.size || 0), 0);
   const quota = await getStorageUsageSnapshot(env.DB, env);
   if (requiredBytes > quota.remainingBytes) {
-    return errorResponse('Cannot copy folder: free-tier 9 GB storage limit would be exceeded.', 413, {
+    return errorResponse('Cannot copy folder: storage limit would be exceeded.', 413, {
       code: 'QUOTA_EXCEEDED',
       remainingBytes: quota.remainingBytes,
     });
@@ -503,13 +528,10 @@ export async function handleCopyFolderCascade(request: Request, env: WorkerEnv, 
       .run();
 
     for (const file of allFiles.filter((fl) => fl.folder_id === srcFolder.id)) {
-      const obj = await env.VAULT_BUCKET.get(buildR2Key(user.id, file.storage_key));
-      if (!obj) continue;
+      const srcBuf = await readFullFileBuffer(env.DB, file.id);
       const newStorageKey = generateId('blob');
       const newFileId = generateId('fil');
-      await env.VAULT_BUCKET.put(buildR2Key(user.id, newStorageKey), await obj.arrayBuffer(), {
-        httpMetadata: { contentType: file.mime_type },
-      });
+
       await env.DB
         .prepare(
           `INSERT INTO files (
@@ -533,6 +555,8 @@ export async function handleCopyFolderCascade(request: Request, env: WorkerEnv, 
           nowIso
         )
         .run();
+
+      await storeFileChunks(env.DB, newFileId, srcBuf);
     }
 
     for (const child of allFolders.filter((ch) => ch.parent_id === srcFolder.id)) {
@@ -573,16 +597,11 @@ export async function handleDeleteFolderCascade(request: Request, env: WorkerEnv
   }
 
   const allFilesRes = await env.DB
-    .prepare('SELECT id, folder_id, storage_key, share_token FROM files WHERE owner_id = ?')
+    .prepare('SELECT id, folder_id, share_token FROM files WHERE owner_id = ?')
     .bind(user.id)
-    .all<{ id: string; folder_id: string; storage_key: string; share_token: string }>();
+    .all<{ id: string; folder_id: string; share_token: string }>();
 
   const nestedFiles = (allFilesRes.results || []).filter((f) => folderIds.has(f.folder_id));
-  const r2Keys = nestedFiles.map((f) => buildR2Key(user.id, f.storage_key));
-
-  for (let i = 0; i < r2Keys.length; i += 100) {
-    await env.VAULT_BUCKET.delete(r2Keys.slice(i, i + 100)).catch(() => undefined);
-  }
 
   for (const fl of nestedFiles) {
     if (fl.share_token) {
@@ -603,7 +622,7 @@ export async function handleDeleteFolderCascade(request: Request, env: WorkerEnv
 }
 
 // =========================================================================
-// UPLOADS (DIRECT <= 10 MiB & R2 MULTIPART CHUNKED <= 500 MiB)
+// UPLOADS (D1 CHUNK-BASED)
 // =========================================================================
 
 async function insertUploadedFileRow(
@@ -701,13 +720,13 @@ export async function handleDirectUpload(request: Request, env: WorkerEnv): Prom
 
   const quotaConfig = getQuotaConfig(env);
   if (uploadedFile.size > quotaConfig.maxDirectUploadBytes || uploadedFile.size > quotaConfig.maxFileSizeBytes) {
-    return errorResponse('File exceeds direct upload size limit. Use chunked upload.', 413);
+    return errorResponse(`File exceeds maximum allowed size of ${Math.round(quotaConfig.maxFileSizeBytes / (1024 * 1024))} MB.`, 413);
   }
 
   const quota = await getStorageUsageSnapshot(env.DB, env);
   if (uploadedFile.size > quota.remainingBytes) {
     return errorResponse(
-      `Storage quota exhausted (9 GB free-tier cap). ${quota.remainingBytes} bytes remaining.`,
+      `Storage quota exhausted (400 MB app limit). ${quota.remainingBytes} bytes remaining.`,
       413,
       { code: 'QUOTA_EXCEEDED', remainingBytes: quota.remainingBytes }
     );
@@ -718,12 +737,9 @@ export async function handleDirectUpload(request: Request, env: WorkerEnv): Prom
   );
   const mimeType = (uploadedFile.type || 'application/octet-stream').slice(0, 160);
   const storageKey = generateId('blob');
-  const r2Key = buildR2Key(user.id, storageKey);
 
   try {
     const buffer = await uploadedFile.arrayBuffer();
-    await env.VAULT_BUCKET.put(r2Key, buffer, { httpMetadata: { contentType: mimeType } });
-
     const fileRecord = await insertUploadedFileRow(env, {
       ownerId: user.id,
       folderId,
@@ -732,6 +748,8 @@ export async function handleDirectUpload(request: Request, env: WorkerEnv): Prom
       size: buffer.byteLength,
       storageKey,
     });
+
+    await storeFileChunks(env.DB, fileRecord.id, new Uint8Array(buffer));
 
     return jsonResponse(
       {
@@ -744,7 +762,6 @@ export async function handleDirectUpload(request: Request, env: WorkerEnv): Prom
       201
     );
   } catch (err) {
-    await env.VAULT_BUCKET.delete(r2Key).catch(() => undefined);
     return errorResponse(
       err instanceof Error ? err.message : 'Failed to store uploaded file.',
       500
@@ -778,7 +795,7 @@ export async function handleUploadInit(request: Request, env: WorkerEnv): Promis
   const totalSize = Number(body.totalSize);
   if (!Number.isFinite(totalSize) || totalSize < 0 || totalSize > quotaConfig.maxFileSizeBytes) {
     return errorResponse(
-      `Invalid file size. Maximum single file size on free tier is ${Math.round(quotaConfig.maxFileSizeBytes / (1024 * 1024))} MB.`,
+      `Invalid file size. Maximum single file size is ${Math.round(quotaConfig.maxFileSizeBytes / (1024 * 1024))} MB.`,
       413
     );
   }
@@ -795,7 +812,7 @@ export async function handleUploadInit(request: Request, env: WorkerEnv): Promis
   const quota = await getStorageUsageSnapshot(env.DB, env);
   if (totalSize > quota.remainingBytes) {
     return errorResponse(
-      `Storage quota exceeded (9 GB free-tier limit). Remaining space: ${quota.remainingBytes} bytes.`,
+      `Storage quota exceeded (400 MB app limit). Remaining space: ${quota.remainingBytes} bytes.`,
       413,
       { code: 'QUOTA_EXCEEDED', remainingBytes: quota.remainingBytes }
     );
@@ -809,14 +826,6 @@ export async function handleUploadInit(request: Request, env: WorkerEnv): Promis
       ? body.mimeType.slice(0, 160)
       : 'application/octet-stream';
 
-  let r2UploadId = 'empty';
-  if (totalSize > 0) {
-    const mpu = await env.VAULT_BUCKET.createMultipartUpload(buildR2Key(user.id, storageKey), {
-      httpMetadata: { contentType: mimeType },
-    });
-    r2UploadId = mpu.uploadId;
-  }
-
   const now = Date.now();
   const createdAt = new Date(now).toISOString();
   const expiresAt = new Date(now + 2 * 60 * 60 * 1000).toISOString();
@@ -826,12 +835,12 @@ export async function handleUploadInit(request: Request, env: WorkerEnv): Promis
       `INSERT INTO upload_sessions (
         upload_id, owner_id, folder_id, storage_key, r2_upload_id, file_name,
         mime_type, total_size, received_bytes, parts_json, expires_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '[]', ?, ?)`
+      ) VALUES (?, ?, ?, ?, 'd1_chunk', ?, ?, ?, 0, '[]', ?, ?)`
     )
-    .bind(uploadId, user.id, folderId, storageKey, r2UploadId, fileName, mimeType, totalSize, expiresAt, createdAt)
+    .bind(uploadId, user.id, folderId, storageKey, fileName, mimeType, totalSize, expiresAt, createdAt)
     .run();
 
-  return jsonResponse({ uploadId, chunkSize: 5 * 1024 * 1024 }, 201);
+    return jsonResponse({ uploadId, chunkSize: D1_CHUNK_SIZE_BYTES }, 201);
 }
 
 interface UploadSessionRow {
@@ -839,7 +848,6 @@ interface UploadSessionRow {
   owner_id: string;
   folder_id: string;
   storage_key: string;
-  r2_upload_id: string;
   file_name: string;
   mime_type: string;
   total_size: number;
@@ -869,32 +877,29 @@ export async function handleUploadChunk(request: Request, env: WorkerEnv, upload
   }
 
   const bodyBuf = await request.arrayBuffer();
-  if (bodyBuf.byteLength > R2_MULTIPART_MAX_PART_BYTES) {
+  if (bodyBuf.byteLength > 15 * 1024 * 1024) {
     return errorResponse('Chunk exceeds maximum part size limit.', 413);
   }
 
-  let parts: Array<{ partNumber: number; etag: string; size: number }> = [];
+  // Store part data in upload_parts table
+  const partBytes = new Uint8Array(bodyBuf);
+  await env.DB
+    .prepare(
+      `INSERT INTO upload_parts (upload_id, part_number, part_data) VALUES (?, ?, ?)
+       ON CONFLICT(upload_id, part_number) DO UPDATE SET part_data = excluded.part_data`
+    )
+    .bind(uploadId, partParam, partBytes)
+    .run();
+
+  let parts: Array<{ partNumber: number; size: number }> = [];
   try {
     parts = JSON.parse(session.parts_json || '[]');
   } catch {
     parts = [];
   }
 
-  const existingOthersSize = parts
-    .filter((p) => p.partNumber !== partParam)
-    .reduce((acc, p) => acc + p.size, 0);
-  if (existingOthersSize + bodyBuf.byteLength > session.total_size) {
-    return errorResponse('Uploaded chunk exceeds declared total file size.', 400);
-  }
-
-  const mpu = env.VAULT_BUCKET.resumeMultipartUpload(
-    buildR2Key(user.id, session.storage_key),
-    session.r2_upload_id
-  );
-  const uploadedPart = await mpu.uploadPart(partParam, bodyBuf);
-
   const nextParts = parts.filter((p) => p.partNumber !== partParam);
-  nextParts.push({ partNumber: partParam, etag: uploadedPart.etag, size: bodyBuf.byteLength });
+  nextParts.push({ partNumber: partParam, size: partBytes.byteLength });
   nextParts.sort((a, b) => a.partNumber - b.partNumber);
   const receivedBytes = nextParts.reduce((acc, p) => acc + p.size, 0);
 
@@ -903,7 +908,7 @@ export async function handleUploadChunk(request: Request, env: WorkerEnv, upload
     .bind(receivedBytes, JSON.stringify(nextParts), uploadId, user.id)
     .run();
 
-  return jsonResponse({ receivedBytes, partNumber: partParam, etag: uploadedPart.etag });
+  return jsonResponse({ receivedBytes, partNumber: partParam });
 }
 
 export async function handleUploadComplete(request: Request, env: WorkerEnv, uploadId: string): Promise<Response> {
@@ -929,24 +934,29 @@ export async function handleUploadComplete(request: Request, env: WorkerEnv, upl
 
   const quota = await getStorageUsageSnapshot(env.DB, env, uploadId);
   if (session.total_size > quota.remainingBytes) {
-    return errorResponse('Storage quota exceeded (9 GB free-tier cap).', 413, {
+    return errorResponse('Storage quota exceeded (400 MB limit).', 413, {
       code: 'QUOTA_EXCEEDED',
       remainingBytes: quota.remainingBytes,
     });
   }
 
-  const r2Key = buildR2Key(user.id, session.storage_key);
   try {
-    if (Number(session.total_size) === 0) {
-      await env.VAULT_BUCKET.put(r2Key, new ArrayBuffer(0), {
-        httpMetadata: { contentType: session.mime_type },
-      });
-    } else {
-      const parts = (JSON.parse(session.parts_json || '[]') as Array<{ partNumber: number; etag: string }>).sort(
-        (a, b) => a.partNumber - b.partNumber
-      );
-      const mpu = env.VAULT_BUCKET.resumeMultipartUpload(r2Key, session.r2_upload_id);
-      await mpu.complete(parts.map((p) => ({ partNumber: p.partNumber, etag: p.etag })));
+    const partsRes = await env.DB
+      .prepare('SELECT part_data FROM upload_parts WHERE upload_id = ? ORDER BY part_number ASC')
+      .bind(uploadId)
+      .all<{ part_data: ArrayBuffer | Uint8Array }>();
+
+    const partBuffers = (partsRes.results || []).map((p) =>
+      p.part_data instanceof Uint8Array ? p.part_data : new Uint8Array(p.part_data)
+    );
+
+    let totalLen = 0;
+    for (const b of partBuffers) totalLen += b.length;
+    const fullBuffer = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const b of partBuffers) {
+      fullBuffer.set(b, offset);
+      offset += b.length;
     }
 
     const fileRecord = await insertUploadedFileRow(env, {
@@ -958,7 +968,11 @@ export async function handleUploadComplete(request: Request, env: WorkerEnv, upl
       storageKey: session.storage_key,
     });
 
+    await storeFileChunks(env.DB, fileRecord.id, fullBuffer);
+
+    // Clean up upload session and parts
     await env.DB.prepare('DELETE FROM upload_sessions WHERE upload_id = ?').bind(uploadId).run();
+    await env.DB.prepare('DELETE FROM upload_parts WHERE upload_id = ?').bind(uploadId).run();
 
     return jsonResponse(
       {
@@ -972,7 +986,7 @@ export async function handleUploadComplete(request: Request, env: WorkerEnv, upl
     );
   } catch (err) {
     return errorResponse(
-      err instanceof Error ? err.message : 'Failed to finalize multipart upload.',
+      err instanceof Error ? err.message : 'Failed to finalize chunked upload.',
       500
     );
   }
@@ -985,25 +999,8 @@ export async function handleUploadCancel(request: Request, env: WorkerEnv, uploa
 
   if (!isValidId(uploadId)) return jsonResponse({ cancelled: true });
 
-  const session = await env.DB
-    .prepare('SELECT storage_key, r2_upload_id FROM upload_sessions WHERE upload_id = ? AND owner_id = ?')
-    .bind(uploadId, user.id)
-    .first<{ storage_key: string; r2_upload_id: string }>();
-
-  if (session) {
-    if (session.r2_upload_id && session.r2_upload_id !== 'empty') {
-      try {
-        const mpu = env.VAULT_BUCKET.resumeMultipartUpload(
-          buildR2Key(user.id, session.storage_key),
-          session.r2_upload_id
-        );
-        await mpu.abort();
-      } catch {
-        // ignore abort error
-      }
-    }
-    await env.DB.prepare('DELETE FROM upload_sessions WHERE upload_id = ?').bind(uploadId).run();
-  }
+  await env.DB.prepare('DELETE FROM upload_sessions WHERE upload_id = ? AND owner_id = ?').bind(uploadId, user.id).run().catch(() => undefined);
+  await env.DB.prepare('DELETE FROM upload_parts WHERE upload_id = ?').bind(uploadId).run().catch(() => undefined);
 
   return jsonResponse({ cancelled: true });
 }
@@ -1027,14 +1024,11 @@ export async function handleFileTicket(request: Request, env: WorkerEnv): Promis
   if (!isValidId(body.storageKey)) return errorResponse('Invalid storageKey.', 400);
 
   const file = await env.DB
-    .prepare('SELECT owner_id, name, mime_type, storage_key FROM files WHERE storage_key = ? AND owner_id = ?')
+    .prepare('SELECT id, owner_id, name, mime_type, storage_key FROM files WHERE storage_key = ? AND owner_id = ?')
     .bind(body.storageKey, user.id)
-    .first<{ owner_id: string; name: string; mime_type: string; storage_key: string }>();
+    .first<{ id: string; owner_id: string; name: string; mime_type: string; storage_key: string }>();
 
   if (!file) return errorResponse('Access denied to requested file.', 403);
-
-  const head = await env.VAULT_BUCKET.head(buildR2Key(user.id, file.storage_key));
-  if (!head) return errorResponse('File does not exist in cloud storage.', 404);
 
   const secret = await resolveSigningSecret(env, env.DB);
   const ticket = await signTicket(
@@ -1042,7 +1036,7 @@ export async function handleFileTicket(request: Request, env: WorkerEnv): Promis
     {
       kind: 'file',
       uid: user.id,
-      storageKey: file.storage_key,
+      fileId: file.id,
       fileName: sanitizeFileName(body.fileName || file.name),
       mimeType: typeof body.mimeType === 'string' && body.mimeType ? body.mimeType : file.mime_type,
     },
@@ -1061,19 +1055,19 @@ export async function handleFileStream(request: Request, env: WorkerEnv): Promis
   const decoded = await verifyTicket<{
     kind: string;
     uid: string;
-    storageKey: string;
+    fileId: string;
     fileName: string;
     mimeType: string;
   }>(secret, ticketParam);
 
-  if (!decoded || decoded.kind !== 'file' || !isValidId(decoded.uid) || !isValidId(decoded.storageKey)) {
+  if (!decoded || decoded.kind !== 'file' || !isValidId(decoded.uid) || !isValidId(decoded.fileId)) {
     return errorResponse('Invalid or expired download ticket.', 401);
   }
 
-  return streamR2ObjectWithRange(
+  return streamD1FileWithRange(
     request,
-    env,
-    buildR2Key(decoded.uid, decoded.storageKey),
+    env.DB,
+    decoded.fileId,
     decoded.fileName,
     decoded.mimeType,
     asAttachment
@@ -1102,25 +1096,25 @@ export async function handleZipTicket(request: Request, env: WorkerEnv): Promise
     );
   }
 
-  const validated: Array<{ storageKey: string; name: string; size: number }> = [];
+  const validated: Array<{ fileId: string; name: string; size: number }> = [];
   let totalSize = 0;
 
   for (const item of body.items) {
     if (!item || !isValidId(item.storageKey)) continue;
     const row = await env.DB
-      .prepare('SELECT owner_id, name, size, storage_key FROM files WHERE storage_key = ? AND owner_id = ?')
+      .prepare('SELECT id, owner_id, name, size FROM files WHERE storage_key = ? AND owner_id = ?')
       .bind(item.storageKey, user.id)
-      .first<{ owner_id: string; name: string; size: number; storage_key: string }>();
+      .first<{ id: string; owner_id: string; name: string; size: number }>();
     if (!row) return errorResponse('Access denied to one or more selected files.', 403);
     totalSize += Number(row.size || 0);
     if (totalSize > MAX_ZIP_TOTAL_BYTES) {
       return errorResponse(
-        `Selected files exceed the ${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MB ZIP export limit. Download files individually or select fewer items.`,
+        `Selected files exceed the ${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MB ZIP export limit.`,
         413
       );
     }
     validated.push({
-      storageKey: row.storage_key,
+      fileId: row.id,
       name: sanitizeFileName(item.name || row.name),
       size: Number(row.size || 0),
     });
@@ -1151,7 +1145,7 @@ export async function handleFileZipStream(request: Request, env: WorkerEnv): Pro
     kind: string;
     uid: string;
     archiveName: string;
-    items: Array<{ storageKey: string; name: string; size?: number }>;
+    items: Array<{ fileId: string; name: string; size?: number }>;
   }>(secret, ticketParam);
 
   if (!decoded || decoded.kind !== 'zip' || !isValidId(decoded.uid) || !Array.isArray(decoded.items)) {
@@ -1161,12 +1155,7 @@ export async function handleFileZipStream(request: Request, env: WorkerEnv): Pro
   return generateBoundedZipResponse(
     env,
     decoded.archiveName,
-    decoded.items.map((item) => ({
-      ownerId: decoded.uid,
-      storageKey: item.storageKey,
-      name: item.name,
-      size: item.size,
-    }))
+    decoded.items
   );
 }
 
@@ -1220,7 +1209,7 @@ export async function handleTouchFile(request: Request, env: WorkerEnv, fileId: 
     .prepare('UPDATE files SET last_accessed_at = ?, updated_at = ? WHERE id = ? AND owner_id = ?')
     .bind(nowIso, nowIso, fileId, user.id)
     .run();
-  return jsonResponse({ updated: true });
+  return jsonResponse({ touched: true });
 }
 
 export async function handleBulkMoveFiles(request: Request, env: WorkerEnv): Promise<Response> {
@@ -1228,33 +1217,35 @@ export async function handleBulkMoveFiles(request: Request, env: WorkerEnv): Pro
   if ('error' in check) return check.error;
   const { user } = check.auth;
 
-  let body: { fileIds?: string[]; targetFolderId?: string };
+  let body: { storageKeys?: string[]; targetFolderId?: string };
   try {
-    body = (await request.json()) as { fileIds?: string[]; targetFolderId?: string };
+    body = (await request.json()) as { storageKeys?: string[]; targetFolderId?: string };
   } catch {
     return errorResponse('Invalid JSON payload.', 400);
   }
 
-  const fileIds = Array.isArray(body.fileIds) ? body.fileIds.filter((id) => isValidId(id)) : [];
+  if (!Array.isArray(body.storageKeys) || body.storageKeys.length === 0) {
+    return errorResponse('No files selected.', 400);
+  }
   const targetFolderId = typeof body.targetFolderId === 'string' && body.targetFolderId ? body.targetFolderId : 'root';
-  if (fileIds.length === 0 || fileIds.length > 200) return errorResponse('Select 1–200 files.', 400);
-
   if (targetFolderId !== 'root') {
     const fld = await env.DB
       .prepare('SELECT id FROM folders WHERE id = ? AND owner_id = ?')
       .bind(targetFolderId, user.id)
       .first<{ id: string }>();
-    if (!fld) return errorResponse('Destination folder not found.', 404);
+    if (!fld) return errorResponse('Target folder not found.', 404);
   }
 
   const nowIso = new Date().toISOString();
-  for (const id of fileIds) {
+  for (const key of body.storageKeys) {
+    if (!isValidId(key)) continue;
     await env.DB
-      .prepare('UPDATE files SET folder_id = ?, updated_at = ? WHERE id = ? AND owner_id = ?')
-      .bind(targetFolderId, nowIso, id, user.id)
+      .prepare('UPDATE files SET folder_id = ?, updated_at = ? WHERE storage_key = ? AND owner_id = ?')
+      .bind(targetFolderId, nowIso, key, user.id)
       .run();
   }
-  return jsonResponse({ updatedCount: fileIds.length });
+
+  return jsonResponse({ moved: true });
 }
 
 export async function handleBulkCopyFiles(request: Request, env: WorkerEnv): Promise<Response> {
@@ -1262,59 +1253,42 @@ export async function handleBulkCopyFiles(request: Request, env: WorkerEnv): Pro
   if ('error' in check) return check.error;
   const { user } = check.auth;
 
-  let body: { fileIds?: string[]; targetFolderId?: string };
+  let body: { storageKeys?: string[]; targetFolderId?: string };
   try {
-    body = (await request.json()) as { fileIds?: string[]; targetFolderId?: string };
+    body = (await request.json()) as { storageKeys?: string[]; targetFolderId?: string };
   } catch {
     return errorResponse('Invalid JSON payload.', 400);
   }
 
-  const fileIds = Array.isArray(body.fileIds) ? body.fileIds.filter((id) => isValidId(id)) : [];
+  if (!Array.isArray(body.storageKeys) || body.storageKeys.length === 0) {
+    return errorResponse('No files selected.', 400);
+  }
   const targetFolderId = typeof body.targetFolderId === 'string' && body.targetFolderId ? body.targetFolderId : 'root';
-  if (fileIds.length === 0 || fileIds.length > 100) return errorResponse('Select 1–100 files.', 400);
-
   if (targetFolderId !== 'root') {
     const fld = await env.DB
       .prepare('SELECT id FROM folders WHERE id = ? AND owner_id = ?')
       .bind(targetFolderId, user.id)
       .first<{ id: string }>();
-    if (!fld) return errorResponse('Destination folder not found.', 404);
-  }
-
-  const sources: DbFileRow[] = [];
-  let requiredBytes = 0;
-  for (const id of fileIds) {
-    const row = await env.DB
-      .prepare('SELECT * FROM files WHERE id = ? AND owner_id = ?')
-      .bind(id, user.id)
-      .first<DbFileRow>();
-    if (!row) return errorResponse('Access denied to one or more files.', 403);
-    sources.push(row);
-    requiredBytes += Number(row.size || 0);
-  }
-
-  const quota = await getStorageUsageSnapshot(env.DB, env);
-  if (requiredBytes > quota.remainingBytes) {
-    return errorResponse('Storage quota exceeded (9 GB free-tier limit).', 413, {
-      code: 'QUOTA_EXCEEDED',
-      remainingBytes: quota.remainingBytes,
-    });
+    if (!fld) return errorResponse('Target folder not found.', 404);
   }
 
   const nowIso = new Date().toISOString();
-  const createdIds: string[] = [];
+  for (const key of body.storageKeys) {
+    if (!isValidId(key)) continue;
+    const file = await env.DB
+      .prepare('SELECT * FROM files WHERE storage_key = ? AND owner_id = ?')
+      .bind(key, user.id)
+      .first<DbFileRow>();
+    if (!file) continue;
 
-  for (const src of sources) {
-    const obj = await env.VAULT_BUCKET.get(buildR2Key(user.id, src.storage_key));
-    if (!obj) continue;
+    const srcBuf = await readFullFileBuffer(env.DB, file.id);
+    const quota = await getStorageUsageSnapshot(env.DB, env);
+    if (srcBuf.length > quota.remainingBytes) {
+      return errorResponse('Storage quota exceeded during copy.', 413);
+    }
+
     const newStorageKey = generateId('blob');
     const newFileId = generateId('fil');
-    const copyName = src.folder_id === targetFolderId ? `Copy of ${src.name}` : src.name;
-    const safeName = sanitizeFileName(copyName, 255);
-
-    await env.VAULT_BUCKET.put(buildR2Key(user.id, newStorageKey), await obj.arrayBuffer(), {
-      httpMetadata: { contentType: src.mime_type },
-    });
 
     await env.DB
       .prepare(
@@ -1328,21 +1302,22 @@ export async function handleBulkCopyFiles(request: Request, env: WorkerEnv): Pro
         newFileId,
         user.id,
         targetFolderId,
-        safeName,
-        getExtension(safeName),
-        src.mime_type,
-        classifyCategory(safeName, src.mime_type),
-        src.size,
+        `Copy of ${file.name}`,
+        file.extension,
+        file.mime_type,
+        file.category,
+        file.size,
         newStorageKey,
         nowIso,
         nowIso,
         nowIso
       )
       .run();
-    createdIds.push(newFileId);
+
+    await storeFileChunks(env.DB, newFileId, srcBuf);
   }
 
-  return jsonResponse({ copiedCount: createdIds.length, createdIds }, 201);
+  return jsonResponse({ copied: true });
 }
 
 export async function handleBulkFavoriteFiles(request: Request, env: WorkerEnv): Promise<Response> {
@@ -1350,31 +1325,31 @@ export async function handleBulkFavoriteFiles(request: Request, env: WorkerEnv):
   if ('error' in check) return check.error;
   const { user } = check.auth;
 
-  let body: { fileIds?: string[]; isFavorite?: boolean };
+  let body: { storageKeys?: string[]; favorite?: boolean };
   try {
-    body = (await request.json()) as { fileIds?: string[]; isFavorite?: boolean };
+    body = (await request.json()) as { storageKeys?: string[]; favorite?: boolean };
   } catch {
     return errorResponse('Invalid JSON payload.', 400);
   }
 
-  const fileIds = Array.isArray(body.fileIds) ? body.fileIds.filter((id) => isValidId(id)) : [];
-  const favVal = body.isFavorite ? 1 : 0;
+  if (!Array.isArray(body.storageKeys) || body.storageKeys.length === 0) {
+    return errorResponse('No files selected.', 400);
+  }
+  const favInt = body.favorite ? 1 : 0;
   const nowIso = new Date().toISOString();
 
-  for (const id of fileIds) {
+  for (const key of body.storageKeys) {
+    if (!isValidId(key)) continue;
     await env.DB
-      .prepare('UPDATE files SET is_favorite = ?, updated_at = ? WHERE id = ? AND owner_id = ?')
-      .bind(favVal, nowIso, id, user.id)
+      .prepare('UPDATE files SET is_favorite = ?, updated_at = ? WHERE storage_key = ? AND owner_id = ?')
+      .bind(favInt, nowIso, key, user.id)
       .run();
   }
-  return jsonResponse({ updatedCount: fileIds.length });
+
+  return jsonResponse({ updated: true });
 }
 
-export async function handleDeleteFileByStorageKey(
-  request: Request,
-  env: WorkerEnv,
-  storageKey: string
-): Promise<Response> {
+export async function handleDeleteFileByStorageKey(request: Request, env: WorkerEnv, storageKey: string): Promise<Response> {
   const check = await requireAuthenticatedMutation(request, env);
   if ('error' in check) return check.error;
   const { user } = check.auth;
@@ -1389,7 +1364,6 @@ export async function handleDeleteFileByStorageKey(
   if (!file) return jsonResponse({ deleted: true });
   if (file.owner_id !== user.id) return errorResponse('Access denied.', 403);
 
-  await env.VAULT_BUCKET.delete(buildR2Key(user.id, storageKey)).catch(() => undefined);
   if (file.share_token) {
     await env.DB.prepare('DELETE FROM shares WHERE share_token = ? AND owner_id = ?').bind(file.share_token, user.id).run().catch(() => undefined);
   }
@@ -1402,15 +1376,6 @@ export async function handlePurgeUserVault(request: Request, env: WorkerEnv): Pr
   const check = await requireAuthenticatedMutation(request, env);
   if ('error' in check) return check.error;
   const { user } = check.auth;
-
-  const files = await env.DB
-    .prepare('SELECT storage_key FROM files WHERE owner_id = ?')
-    .bind(user.id)
-    .all<{ storage_key: string }>();
-  const r2Keys = (files.results || []).map((f) => buildR2Key(user.id, f.storage_key));
-  for (let i = 0; i < r2Keys.length; i += 100) {
-    await env.VAULT_BUCKET.delete(r2Keys.slice(i, i + 100)).catch(() => undefined);
-  }
 
   await env.DB.prepare('DELETE FROM shares WHERE owner_id = ?').bind(user.id).run();
   await env.DB.prepare('DELETE FROM files WHERE owner_id = ?').bind(user.id).run();
@@ -1430,21 +1395,13 @@ export async function handleUpsertShare(request: Request, env: WorkerEnv): Promi
 
   let body: {
     shareToken?: string;
-    resourceType?: 'file' | 'folder' | 'collection';
+    resourceType?: string;
     resourceId?: string;
     title?: string;
-    permission?: 'view' | 'download';
+    permission?: string;
     enabled?: boolean;
     expiresAt?: string;
-    items?: Array<{
-      fileId: string;
-      storageKey: string;
-      name: string;
-      mimeType: string;
-      size: number;
-      extension: string;
-      category: string;
-    }>;
+    items?: Array<{ fileId: string; storageKey: string; name: string }>;
   };
   try {
     body = (await request.json()) as typeof body;
@@ -1667,16 +1624,16 @@ export async function handlePublicShareFileStream(
   }
 
   const item = await env.DB
-    .prepare('SELECT storage_key, name, mime_type FROM share_items WHERE share_token = ? AND storage_key = ?')
+    .prepare('SELECT file_id, name, mime_type FROM share_items WHERE share_token = ? AND storage_key = ?')
     .bind(shareToken, storageKey)
-    .first<{ storage_key: string; name: string; mime_type: string }>();
+    .first<{ file_id: string; name: string; mime_type: string }>();
 
   if (!item) return errorResponse('File is not part of this share.', 404);
 
-  return streamR2ObjectWithRange(
+  return streamD1FileWithRange(
     request,
-    env,
-    buildR2Key(share.owner_id, item.storage_key),
+    env.DB,
+    item.file_id,
     item.name,
     item.mime_type,
     asAttachment
@@ -1701,21 +1658,19 @@ export async function handlePublicShareZip(env: WorkerEnv, shareToken: string): 
   }
 
   const itemsRes = await env.DB
-    .prepare('SELECT storage_key, name, size FROM share_items WHERE share_token = ?')
+    .prepare('SELECT file_id, name, size FROM share_items WHERE share_token = ?')
     .bind(shareToken)
-    .all<{ storage_key: string; name: string; size: number }>();
+    .all<{ file_id: string; name: string; size: number }>();
 
   return generateBoundedZipResponse(
     env,
     share.title || 'Shared-Archive.zip',
     (itemsRes.results || []).map((it) => ({
-      ownerId: share.owner_id,
-      storageKey: it.storage_key,
+      fileId: it.file_id,
       name: it.name,
       size: Number(it.size || 0),
     }))
   );
 }
 
-// Re-export optional auth check helper
 export { authenticateSession };

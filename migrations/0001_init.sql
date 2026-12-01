@@ -179,3 +179,22 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 );
 
 CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start);
+
+CREATE TABLE IF NOT EXISTS file_chunks (
+  id TEXT PRIMARY KEY,
+  file_id TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  chunk_data BLOB NOT NULL,
+  FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_file_chunks_file_index ON file_chunks(file_id, chunk_index);
+
+CREATE TABLE IF NOT EXISTS upload_parts (
+  upload_id TEXT NOT NULL,
+  part_number INTEGER NOT NULL,
+  part_data BLOB NOT NULL,
+  PRIMARY KEY (upload_id, part_number)
+);
+
+

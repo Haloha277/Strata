@@ -432,38 +432,7 @@ export async function handleDeleteAccount(request: Request, env: WorkerEnv): Pro
 
   const { user } = check.auth;
 
-  // Abort any in-flight multipart uploads
-  const uploads = await env.DB
-    .prepare('SELECT storage_key, r2_upload_id FROM upload_sessions WHERE owner_id = ?')
-    .bind(user.id)
-    .all<{ storage_key: string; r2_upload_id: string }>();
-
-  for (const up of uploads.results || []) {
-    if (up.r2_upload_id && up.r2_upload_id !== 'empty') {
-      try {
-        const handle = env.VAULT_BUCKET.resumeMultipartUpload(buildR2Key(user.id, up.storage_key), up.r2_upload_id);
-        await handle.abort();
-      } catch {
-        // ignore abort errors during account deletion
-      }
-    }
-  }
-
-  // Delete all physical R2 objects owned by user
-  const files = await env.DB
-    .prepare('SELECT storage_key FROM files WHERE owner_id = ?')
-    .bind(user.id)
-    .all<{ storage_key: string }>();
-
-  const r2Keys = (files.results || []).map((f) => buildR2Key(user.id, f.storage_key));
-  for (let i = 0; i < r2Keys.length; i += 100) {
-    const chunk = r2Keys.slice(i, i + 100);
-    if (chunk.length > 0) {
-      await env.VAULT_BUCKET.delete(chunk).catch(() => undefined);
-    }
-  }
-
-  // Cascade-deletes sessions, folders, files, shares, publications, secrets, analytics, upload_sessions
+  // Cascade-deletes sessions, folders, files, file_chunks, shares, publications, secrets, analytics, upload_sessions
   await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id).run();
 
   return jsonResponse(

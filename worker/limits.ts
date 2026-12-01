@@ -1,13 +1,12 @@
 import type { D1DatabaseLike, WorkerEnv } from './types';
 
-// Strict Zero-Cost Cloudflare Free-Tier Guards
-export const DEFAULT_GLOBAL_QUOTA_BYTES = 9 * 1024 * 1024 * 1024; // 9 GiB (1 GB headroom under R2 10 GB free cap)
-export const DEFAULT_MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024; // 500 MiB per file
-export const DEFAULT_MAX_DIRECT_UPLOAD_BYTES = 95 * 1024 * 1024; // 95 MiB (under Workers 100 MB request body limit)
-export const R2_MULTIPART_MIN_PART_BYTES = 5 * 1024 * 1024; // 5 MiB (required by Cloudflare R2 multipart API)
-export const R2_MULTIPART_MAX_PART_BYTES = 25 * 1024 * 1024; // 25 MiB chunk safety ceiling
+// Strict Zero-Cost Cloudflare D1 Free-Tier Limits & Conservative Quotas
+export const DEFAULT_GLOBAL_QUOTA_BYTES = 400 * 1024 * 1024; // 400 MB (under D1 500 MB free limit)
+export const DEFAULT_MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MiB per file
+export const DEFAULT_MAX_DIRECT_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MiB direct upload ceiling
+export const D1_CHUNK_SIZE_BYTES = 256 * 1024; // 256 KiB chunks (safely below D1's 2,000,000 byte row/BLOB limit)
 export const MAX_ZIP_FILES = 50;
-export const MAX_ZIP_TOTAL_BYTES = 48 * 1024 * 1024; // 48 MiB uncompressed ZIP ceiling (Workers 128 MB RAM limit)
+export const MAX_ZIP_TOTAL_BYTES = 35 * 1024 * 1024; // 35 MiB uncompressed ZIP ceiling
 
 export function getQuotaConfig(env: WorkerEnv) {
   const parseNum = (raw: string | undefined, fallback: number): number => {

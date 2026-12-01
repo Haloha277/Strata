@@ -24,7 +24,7 @@ import {
   sanitizeFileName,
   VALID_CATEGORIES,
 } from './utils';
-import { type DbFileRow, streamR2ObjectWithRange } from './vault';
+import { type DbFileRow, streamD1FileWithRange } from './vault';
 
 interface JoinedPublicFileRow extends DbFileRow {
   pub_username: string;
@@ -975,10 +975,10 @@ export async function handlePublicFileStream(
     await recordEngagementEvent(env, fileId, 'download', viewerAuth ? 'member' : 'visitor', visitorKey);
   }
 
-  return streamR2ObjectWithRange(
+  return streamD1FileWithRange(
     request,
-    env,
-    buildR2Key(row.owner_id, row.storage_key),
+    env.DB,
+    row.id,
     row.name,
     row.mime_type,
     asAttachment,

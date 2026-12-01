@@ -11,63 +11,8 @@ export interface D1DatabaseLike {
   exec(query: string): Promise<unknown>;
 }
 
-export interface R2ObjectMetaLike {
-  key: string;
-  size: number;
-  etag?: string;
-  httpEtag?: string;
-  httpMetadata?: {
-    contentType?: string;
-  };
-}
-
-export interface R2ObjectWithBodyLike extends R2ObjectMetaLike {
-  body: ReadableStream<Uint8Array>;
-  arrayBuffer(): Promise<ArrayBuffer>;
-}
-
-export interface R2UploadedPartLike {
-  partNumber: number;
-  etag: string;
-}
-
-export interface R2MultipartUploadLike {
-  readonly key: string;
-  readonly uploadId: string;
-  uploadPart(
-    partNumber: number,
-    value: ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array> | string | Blob
-  ): Promise<R2UploadedPartLike>;
-  complete(uploadedParts: R2UploadedPartLike[]): Promise<R2ObjectMetaLike>;
-  abort(): Promise<void>;
-}
-
-export interface R2BucketLike {
-  head(key: string): Promise<R2ObjectMetaLike | null>;
-  get(
-    key: string,
-    options?: {
-      range?: { offset?: number; length?: number; suffix?: number };
-    }
-  ): Promise<R2ObjectWithBodyLike | null>;
-  put(
-    key: string,
-    value: ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array> | string | Blob | null,
-    options?: {
-      httpMetadata?: { contentType?: string };
-    }
-  ): Promise<R2ObjectMetaLike | null>;
-  delete(keys: string | string[]): Promise<void>;
-  createMultipartUpload(
-    key: string,
-    options?: { httpMetadata?: { contentType?: string } }
-  ): Promise<R2MultipartUploadLike>;
-  resumeMultipartUpload(key: string, uploadId: string): R2MultipartUploadLike;
-}
-
 export interface WorkerEnv {
   DB: D1DatabaseLike;
-  VAULT_BUCKET: R2BucketLike;
   SESSION_SECRET?: string;
   STORAGE_LIMIT_BYTES?: string;
   MAX_FILE_SIZE_BYTES?: string;
