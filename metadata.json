@@ -1,0 +1,6 @@
+{
+  "name": "StrataVault",
+  "description": "Persistent cloud file storage, organization, multi-file preview, bulk ZIP download, and public link sharing platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,299 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Validation Blueprint: UserProfile
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'photoURL', 'theme', 'language',
+          'storageQuotaBytes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL', 'theme', 'language',
+          'storageQuotaBytes', 'username', 'bio', 'publicProfileEnabled',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.photoURL is string && data.photoURL.size() <= 1024
+        && data.theme in ['light', 'dark', 'system']
+        && data.language in ['en', 'es', 'fr', 'de', 'ja']
+        && data.storageQuotaBytes is number && data.storageQuotaBytes > 0 && data.storageQuotaBytes <= 107374182400
+        && (!('username' in data) || (data.username is string && data.username.size() <= 32))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 300))
+        && (!('publicProfileEnabled' in data) || data.publicProfileEnabled is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: Folder
+    function isValidFolder(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'parentId', 'color', 'isShared',
+          'shareToken', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'parentId', 'color', 'isShared',
+          'shareToken', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && isValidId(data.parentId)
+        && data.color is string && data.color.size() >= 1 && data.color.size() <= 32
+        && data.isShared is bool
+        && data.shareToken is string && data.shareToken.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: FileRecord
+    function isValidFileRecord(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'folderId', 'name', 'extension', 'mimeType',
+          'category', 'size', 'storageKey', 'isFavorite', 'isShared',
+          'shareToken', 'lastAccessedAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'folderId', 'name', 'extension', 'mimeType',
+          'category', 'size', 'storageKey', 'isFavorite', 'isShared',
+          'shareToken', 'description', 'publicationStatus', 'passwordProtected',
+          'allowDownload', 'publishedAt', 'lastAccessedAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.folderId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 255
+        && data.extension is string && data.extension.size() <= 32
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 160
+        && data.category in ['images', 'videos', 'documents', 'audio', 'archives', 'software', 'code', 'other']
+        && data.size is number && data.size >= 0 && data.size <= 5368709120
+        && isValidId(data.storageKey)
+        && data.isFavorite is bool
+        && data.isShared is bool
+        && data.shareToken is string && data.shareToken.size() <= 128
+        && (!('description' in data) || (data.description is string && data.description.size() <= 2000))
+        && (!('publicationStatus' in data) || data.publicationStatus in ['private', 'unlisted', 'public'])
+        && (!('passwordProtected' in data) || data.passwordProtected is bool)
+        && (!('allowDownload' in data) || data.allowDownload is bool)
+        && (!('publishedAt' in data) || (data.publishedAt is string && data.publishedAt.size() <= 64))
+        && data.lastAccessedAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: ShareLink
+    function isValidShareLink(data) {
+      return data.keys().hasAll([
+          'shareToken', 'ownerId', 'resourceType', 'resourceId', 'resourceIds',
+          'title', 'permission', 'enabled', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'shareToken', 'ownerId', 'resourceType', 'resourceId', 'resourceIds',
+          'title', 'permission', 'enabled', 'expiresAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.shareToken) && data.shareToken.size() >= 6
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.resourceType in ['file', 'folder', 'collection']
+        && isValidId(data.resourceId)
+        && data.resourceIds is list && data.resourceIds.size() <= 50
+        && (data.resourceIds.size() == 0 || (data.resourceIds[0] is string && data.resourceIds[0].size() <= 128))
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 255
+        && data.permission in ['view', 'download']
+        && data.enabled is bool
+        && data.expiresAt is string && data.expiresAt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Users Collection (PII strictly isolated to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedUser()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'bio', 'publicProfileEnabled', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'language', 'updatedAt'])
+        );
+      allow delete: if isValidId(userId) && isVerifiedUser() && isOwner(userId);
+    }
+
+    // Folders Collection
+    match /folders/{folderId} {
+      allow get: if isValidId(folderId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(folderId)
+        && isVerifiedUser()
+        && isValidFolder(incoming())
+        && incoming().id == folderId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          incoming().parentId == 'root' ||
+          (
+            exists(/databases/$(database)/documents/folders/$(incoming().parentId)) &&
+            get(/databases/$(database)/documents/folders/$(incoming().parentId)).data.ownerId == request.auth.uid
+          )
+        );
+      allow update: if isValidId(folderId)
+        && isVerifiedUser()
+        && isValidFolder(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'color', 'updatedAt']) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['parentId', 'updatedAt']) &&
+            incoming().parentId != folderId &&
+            (
+              incoming().parentId == 'root' ||
+              (
+                exists(/databases/$(database)/documents/folders/$(incoming().parentId)) &&
+                get(/databases/$(database)/documents/folders/$(incoming().parentId)).data.ownerId == request.auth.uid
+              )
+            )
+          ) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['isShared', 'shareToken', 'updatedAt'])
+        );
+      allow delete: if isValidId(folderId)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // Files Collection
+    match /files/{fileId} {
+      allow get: if isValidId(fileId) && isSignedIn() && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(fileId)
+        && isVerifiedUser()
+        && isValidFileRecord(incoming())
+        && incoming().id == fileId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          incoming().folderId == 'root' ||
+          (
+            exists(/databases/$(database)/documents/folders/$(incoming().folderId)) &&
+            get(/databases/$(database)/documents/folders/$(incoming().folderId)).data.ownerId == request.auth.uid
+          )
+        );
+      allow update: if isValidId(fileId)
+        && isVerifiedUser()
+        && isValidFileRecord(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().storageKey == existing().storageKey
+        && incoming().size == existing().size
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'extension', 'category', 'updatedAt']) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['folderId', 'updatedAt']) &&
+            (
+              incoming().folderId == 'root' ||
+              (
+                exists(/databases/$(database)/documents/folders/$(incoming().folderId)) &&
+                get(/databases/$(database)/documents/folders/$(incoming().folderId)).data.ownerId == request.auth.uid
+              )
+            )
+          ) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['isFavorite', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastAccessedAt', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['isShared', 'shareToken', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'description', 'category', 'publicationStatus', 'passwordProtected',
+            'allowDownload', 'publishedAt', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'extension', 'description', 'category', 'publicationStatus',
+            'passwordProtected', 'allowDownload', 'publishedAt', 'updatedAt'
+          ])
+        );
+      allow delete: if isValidId(fileId)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // Shares Collection
+    match /shares/{shareToken} {
+      allow get: if isValidId(shareToken) && (
+        existing().enabled == true ||
+        (isSignedIn() && existing().ownerId == request.auth.uid)
+      );
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(shareToken)
+        && isVerifiedUser()
+        && isValidShareLink(incoming())
+        && incoming().shareToken == shareToken
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(shareToken)
+        && isVerifiedUser()
+        && isValidShareLink(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().shareToken == existing().shareToken
+        && incoming().ownerId == existing().ownerId
+        && incoming().resourceType == existing().resourceType
+        && incoming().resourceId == existing().resourceId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['permission', 'enabled', 'expiresAt', 'title', 'updatedAt']);
+      allow delete: if isValidId(shareToken)
+        && isVerifiedUser()
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}
