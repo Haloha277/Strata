@@ -47,25 +47,71 @@ const blobUrlCache = new Map<string, string>();
 const unlockedFileSessionTokens = new Map<string, string>();
 
 async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array> {
-  let chunksSnap;
+  let fileSnap;
   try {
-    chunksSnap = await getDocs(collection(db, 'files', fileId, 'chunks'));
+    fileSnap = await getDoc(doc(db, 'files', fileId));
   } catch (err) {
-    handleFirestoreError(err, OperationType.LIST, `files/${fileId}/chunks`);
+    handleFirestoreError(err, OperationType.GET, `files/${fileId}`);
   }
 
-  const ordered = chunksSnap.docs
-    .map((d) => {
-      const raw = d.data() as { index?: number; data?: Bytes | Uint8Array };
-      const bytes =
-        raw.data && typeof (raw.data as Bytes).toUint8Array === 'function'
-          ? (raw.data as Bytes).toUint8Array()
-          : raw.data instanceof Uint8Array
-          ? raw.data
-          : new Uint8Array(0);
-      return { index: Number(raw.index || 0), bytes };
-    })
-    .sort((a, b) => a.index - b.index);
+  const fileMeta = fileSnap.exists() ? (fileSnap.data() as Record<string, unknown>) : null;
+  const declaredChunkCount = Number(fileMeta?.chunkCount || 0);
+
+  let ordered: Array<{ index: number; bytes: Uint8Array }> = [];
+
+  if (declaredChunkCount > 0) {
+    const chunkSnaps = await Promise.all(
+      Array.from({ length: declaredChunkCount }, (_, i) => {
+        const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
+        return getDoc(doc(db, 'files', fileId, 'chunks', chunkDocId)).catch((err) =>
+          handleFirestoreError(err, OperationType.GET, `files/${fileId}/chunks/${chunkDocId}`)
+        );
+      })
+    );
+
+    ordered = chunkSnaps
+      .filter((s) => s.exists())
+      .map((s) => {
+        const raw = s.data() as { index?: number; data?: Bytes | Uint8Array };
+        const bytes =
+          raw.data && typeof (raw.data as Bytes).toUint8Array === 'function'
+            ? (raw.data as Bytes).toUint8Array()
+            : raw.data instanceof Uint8Array
+            ? raw.data
+            : new Uint8Array(0);
+        return { index: Number(raw.index || 0), bytes };
+      })
+      .sort((a, b) => a.index - b.index);
+  } else if (String(fileMeta?.storageKey || '').startsWith('blob_')) {
+    ordered = [];
+  } else {
+    let chunksSnap = null;
+    try {
+      chunksSnap = await getDocs(collection(db, 'files', fileId, 'chunks'));
+    } catch {
+      chunksSnap = null;
+    }
+
+    if (chunksSnap) {
+      ordered = chunksSnap.docs
+        .map((d) => {
+          const raw = d.data() as { index?: number; data?: Bytes | Uint8Array };
+          const bytes =
+            raw.data && typeof (raw.data as Bytes).toUint8Array === 'function'
+              ? (raw.data as Bytes).toUint8Array()
+              : raw.data instanceof Uint8Array
+              ? raw.data
+              : new Uint8Array(0);
+          return { index: Number(raw.index || 0), bytes };
+        })
+        .sort((a, b) => a.index - b.index);
+    }
+  }
+
+  const declaredSize = Number(fileMeta?.size || 0);
+  if (ordered.length === 0 && declaredSize > 0) {
+    throw new Error('File content is not stored in Firestore chunks for this legacy item.');
+  }
 
   let totalLen = 0;
   for (const c of ordered) totalLen += c.bytes.length;
@@ -556,9 +602,14 @@ export async function fetchPublicFileDetails(
   let streamUrl: string | null = null;
   let downloadUrl: string | null = null;
   if (unlocked) {
-    streamUrl = await getBlobUrlForFile(fileId, card.mimeType);
-    if (card.allowDownload) {
-      downloadUrl = streamUrl;
+    try {
+      streamUrl = await getBlobUrlForFile(fileId, card.mimeType);
+      if (card.allowDownload) {
+        downloadUrl = streamUrl;
+      }
+    } catch {
+      streamUrl = null;
+      downloadUrl = null;
     }
   }
 

@@ -323,7 +323,7 @@ service cloud.firestore {
       allow delete: if isVerifiedUser() && isValidId(fileId) && existing().ownerId == request.auth.uid;
 
       match /chunks/{chunkId} {
-        allow get, list: if isValidId(fileId) &&
+        allow get: if isValidId(fileId) && isValidId(chunkId) &&
           exists(/databases/$(database)/documents/files/$(fileId)) && (
             get(/databases/$(database)/documents/files/$(fileId)).data.publicationStatus == 'public' ||
             get(/databases/$(database)/documents/files/$(fileId)).data.publicationStatus == 'unlisted' ||
@@ -332,6 +332,9 @@ service cloud.firestore {
               get(/databases/$(database)/documents/shares/$(get(/databases/$(database)/documents/files/$(fileId)).data.shareToken)).data.enabled == true) ||
             (isSignedIn() && get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid)
           );
+        allow list: if (isSignedIn() && existing().ownerId == request.auth.uid) ||
+          (exists(/databases/$(database)/documents/files/$(fileId)) &&
+            get(/databases/$(database)/documents/files/$(fileId)).data.publicationStatus in ['public', 'unlisted']);
         allow create: if isVerifiedUser() &&
           isValidId(fileId) &&
           isValidId(chunkId) &&
