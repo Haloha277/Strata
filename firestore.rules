@@ -1,0 +1,416 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core helper primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+        'uid', 'email', 'displayName', 'username', 'bio', 'publicProfileEnabled',
+        'photoURL', 'theme', 'language', 'storageQuotaBytes', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid', 'email', 'displayName', 'username', 'bio', 'publicProfileEnabled',
+        'photoURL', 'theme', 'language', 'storageQuotaBytes', 'createdAt', 'updatedAt'
+      ]) &&
+      data.uid == userId &&
+      data.uid == request.auth.uid &&
+      isValidStr(data.email, 3, 254) &&
+      isValidStr(data.displayName, 1, 100) &&
+      isValidStr(data.username, 1, 40) &&
+      data.username.matches('^[a-z0-9_\\-]+$') &&
+      isValidStr(data.bio, 0, 500) &&
+      data.publicProfileEnabled is bool &&
+      isValidStr(data.photoURL, 0, 1024) &&
+      data.theme in ['light', 'dark', 'system'] &&
+      data.language in ['en', 'es', 'fr', 'de', 'ja'] &&
+      data.storageQuotaBytes is number &&
+      data.storageQuotaBytes > 0 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'username', 'displayName', 'photoURL', 'bio', 'discoverable', 'updatedAt']) &&
+      data.keys().hasOnly(['uid', 'username', 'displayName', 'photoURL', 'bio', 'discoverable', 'updatedAt']) &&
+      data.uid == userId &&
+      data.uid == request.auth.uid &&
+      isValidStr(data.username, 1, 40) &&
+      data.username.matches('^[a-z0-9_\\-]+$') &&
+      isValidStr(data.displayName, 1, 100) &&
+      isValidStr(data.photoURL, 0, 1024) &&
+      isValidStr(data.bio, 0, 500) &&
+      data.discoverable is bool &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidFolder(data, folderId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'name', 'parentId', 'color', 'isShared', 'shareToken', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'name', 'parentId', 'color', 'isShared', 'shareToken', 'createdAt', 'updatedAt'
+      ]) &&
+      data.id == folderId &&
+      data.ownerId == request.auth.uid &&
+      isValidStr(data.name, 1, 200) &&
+      isValidId(data.parentId) &&
+      isValidStr(data.color, 1, 32) &&
+      data.isShared is bool &&
+      isValidStr(data.shareToken, 0, 128) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidVaultFile(data, fileId) {
+      return data.keys().hasAll([
+        'id', 'ownerId', 'folderId', 'name', 'extension', 'mimeType', 'category', 'size',
+        'storageKey', 'chunkCount', 'isFavorite', 'isShared', 'shareToken', 'description',
+        'publicationStatus', 'passwordProtected', 'allowDownload', 'publishedAt',
+        'viewCount', 'downloadCount', 'publisherDisplayName', 'publisherUsername',
+        'publisherPhotoURL', 'lastAccessedAt', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'ownerId', 'folderId', 'name', 'extension', 'mimeType', 'category', 'size',
+        'storageKey', 'chunkCount', 'isFavorite', 'isShared', 'shareToken', 'description',
+        'publicationStatus', 'passwordProtected', 'allowDownload', 'publishedAt',
+        'viewCount', 'downloadCount', 'publisherDisplayName', 'publisherUsername',
+        'publisherPhotoURL', 'lastAccessedAt', 'createdAt', 'updatedAt'
+      ]) &&
+      data.id == fileId &&
+      isValidId(data.ownerId) &&
+      isValidId(data.folderId) &&
+      isValidStr(data.name, 1, 255) &&
+      isValidStr(data.extension, 0, 32) &&
+      isValidStr(data.mimeType, 1, 160) &&
+      data.category in ['images', 'videos', 'documents', 'audio', 'archives', 'software', 'code', 'other'] &&
+      data.size is number &&
+      data.size >= 0 &&
+      data.size <= 10485760 &&
+      isValidStr(data.storageKey, 1, 160) &&
+      data.chunkCount is number &&
+      data.chunkCount >= 1 &&
+      data.chunkCount <= 64 &&
+      data.isFavorite is bool &&
+      data.isShared is bool &&
+      isValidStr(data.shareToken, 0, 128) &&
+      isValidStr(data.description, 0, 2000) &&
+      data.publicationStatus in ['private', 'unlisted', 'public'] &&
+      data.passwordProtected is bool &&
+      data.allowDownload is bool &&
+      isValidStr(data.publishedAt, 0, 64) &&
+      data.viewCount is number &&
+      data.viewCount >= 0 &&
+      data.downloadCount is number &&
+      data.downloadCount >= 0 &&
+      isValidStr(data.publisherDisplayName, 0, 100) &&
+      isValidStr(data.publisherUsername, 0, 40) &&
+      isValidStr(data.publisherPhotoURL, 0, 1024) &&
+      isValidStr(data.lastAccessedAt, 0, 64) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidFileChunk(data) {
+      return data.keys().hasAll(['ownerId', 'index', 'data']) &&
+      data.keys().hasOnly(['ownerId', 'index', 'data']) &&
+      data.ownerId == request.auth.uid &&
+      data.index is number &&
+      data.index >= 0 &&
+      data.index < 64 &&
+      data.data is bytes &&
+      data.data.size() <= 600000;
+    }
+
+    function isValidPublicationSecret(data, fileId) {
+      return data.keys().hasAll(['fileId', 'ownerId', 'salt', 'hash', 'updatedAt']) &&
+      data.keys().hasOnly(['fileId', 'ownerId', 'salt', 'hash', 'updatedAt']) &&
+      data.fileId == fileId &&
+      data.ownerId == request.auth.uid &&
+      isValidStr(data.salt, 16, 128) &&
+      isValidStr(data.hash, 32, 128) &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidShareLink(data, shareToken) {
+      return data.keys().hasAll([
+        'shareToken', 'ownerId', 'resourceType', 'resourceId', 'resourceIds',
+        'items', 'title', 'permission', 'enabled', 'expiresAt', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'shareToken', 'ownerId', 'resourceType', 'resourceId', 'resourceIds',
+        'items', 'title', 'permission', 'enabled', 'expiresAt', 'createdAt', 'updatedAt'
+      ]) &&
+      data.shareToken == shareToken &&
+      data.ownerId == request.auth.uid &&
+      data.resourceType in ['file', 'folder', 'collection'] &&
+      isValidStr(data.resourceId, 1, 128) &&
+      data.resourceIds is list &&
+      data.resourceIds.size() <= 50 &&
+      (data.resourceIds.size() == 0 || data.resourceIds[0] is string) &&
+      data.items is list &&
+      data.items.size() <= 50 &&
+      (data.items.size() == 0 || data.items[0] is map) &&
+      isValidStr(data.title, 1, 255) &&
+      data.permission in ['view', 'download'] &&
+      data.enabled is bool &&
+      isValidStr(data.expiresAt, 0, 64) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidFileReport(data, reportId) {
+      return data.keys().hasAll(['id', 'fileId', 'reporterUid', 'reason', 'details', 'createdAt']) &&
+      data.keys().hasOnly(['id', 'fileId', 'reporterUid', 'reason', 'details', 'createdAt']) &&
+      data.id == reportId &&
+      isValidId(data.fileId) &&
+      data.reporterUid == request.auth.uid &&
+      isValidStr(data.reason, 1, 100) &&
+      isValidStr(data.details, 0, 1000) &&
+      data.createdAt is timestamp;
+    }
+
+    // 1. Private User Profiles (strictly owner-isolated PII)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'username', 'bio', 'publicProfileEnabled', 'photoURL', 'theme', 'language', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+    }
+
+    // 2. Public Publisher Profiles (non-PII)
+    match /publicProfiles/{userId} {
+      allow get: if isValidId(userId) && (existing().discoverable == true || isOwner(userId));
+      allow list: if existing().discoverable == true || (isSignedIn() && existing().uid == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidPublicProfile(incoming(), userId) &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidPublicProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'username', 'displayName', 'photoURL', 'bio', 'discoverable', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(userId) && isOwner(userId);
+    }
+
+    // 3. Folders
+    match /folders/{folderId} {
+      allow get: if isSignedIn() && isValidId(folderId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() &&
+        isValidId(folderId) &&
+        isValidFolder(incoming(), folderId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().parentId == 'root' ||
+          (exists(/databases/$(database)/documents/folders/$(incoming().parentId)) &&
+           get(/databases/$(database)/documents/folders/$(incoming().parentId)).data.ownerId == request.auth.uid));
+      allow update: if isVerifiedUser() &&
+        isValidId(folderId) &&
+        existing().ownerId == request.auth.uid &&
+        isValidFolder(incoming(), folderId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().parentId == 'root' ||
+          (incoming().parentId != folderId &&
+           exists(/databases/$(database)/documents/folders/$(incoming().parentId)) &&
+           get(/databases/$(database)/documents/folders/$(incoming().parentId)).data.ownerId == request.auth.uid)) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'parentId', 'color', 'isShared', 'shareToken', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(folderId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 4. Files + Chunk Subcollection
+    match /files/{fileId} {
+      allow get: if isValidId(fileId) && (
+        existing().publicationStatus == 'public' ||
+        existing().publicationStatus == 'unlisted' ||
+        (existing().shareToken != '' &&
+          exists(/databases/$(database)/documents/shares/$(existing().shareToken)) &&
+          get(/databases/$(database)/documents/shares/$(existing().shareToken)).data.enabled == true) ||
+        (isSignedIn() && existing().ownerId == request.auth.uid)
+      );
+      allow list: if existing().publicationStatus == 'public' || (isSignedIn() && existing().ownerId == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(fileId) &&
+        isValidVaultFile(incoming(), fileId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (incoming().folderId == 'root' ||
+          (exists(/databases/$(database)/documents/folders/$(incoming().folderId)) &&
+           get(/databases/$(database)/documents/folders/$(incoming().folderId)).data.ownerId == request.auth.uid));
+      allow update: if isVerifiedUser() &&
+        isValidId(fileId) &&
+        isValidVaultFile(incoming(), fileId) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (existing().ownerId == request.auth.uid &&
+            incoming().updatedAt == request.time &&
+            (incoming().folderId == 'root' ||
+              (exists(/databases/$(database)/documents/folders/$(incoming().folderId)) &&
+               get(/databases/$(database)/documents/folders/$(incoming().folderId)).data.ownerId == request.auth.uid)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'folderId', 'name', 'extension', 'category', 'isFavorite', 'isShared', 'shareToken',
+              'description', 'publicationStatus', 'passwordProtected', 'allowDownload',
+              'publishedAt', 'publisherDisplayName', 'publisherUsername', 'publisherPhotoURL',
+              'lastAccessedAt', 'updatedAt'
+            ])) ||
+          ((existing().publicationStatus == 'public' || existing().publicationStatus == 'unlisted') &&
+            ((incoming().diff(existing()).affectedKeys().hasOnly(['viewCount']) &&
+              incoming().viewCount == existing().viewCount + 1) ||
+             (incoming().diff(existing()).affectedKeys().hasOnly(['downloadCount']) &&
+              incoming().downloadCount == existing().downloadCount + 1)))
+        );
+      allow delete: if isVerifiedUser() && isValidId(fileId) && existing().ownerId == request.auth.uid;
+
+      match /chunks/{chunkId} {
+        allow get, list: if isValidId(fileId) &&
+          exists(/databases/$(database)/documents/files/$(fileId)) && (
+            get(/databases/$(database)/documents/files/$(fileId)).data.publicationStatus == 'public' ||
+            get(/databases/$(database)/documents/files/$(fileId)).data.publicationStatus == 'unlisted' ||
+            (get(/databases/$(database)/documents/files/$(fileId)).data.shareToken != '' &&
+              exists(/databases/$(database)/documents/shares/$(get(/databases/$(database)/documents/files/$(fileId)).data.shareToken)) &&
+              get(/databases/$(database)/documents/shares/$(get(/databases/$(database)/documents/files/$(fileId)).data.shareToken)).data.enabled == true) ||
+            (isSignedIn() && get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid)
+          );
+        allow create: if isVerifiedUser() &&
+          isValidId(fileId) &&
+          isValidId(chunkId) &&
+          isValidFileChunk(incoming()) &&
+          exists(/databases/$(database)/documents/files/$(fileId)) &&
+          get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isVerifiedUser() &&
+          isValidId(fileId) &&
+          isValidId(chunkId) &&
+          exists(/databases/$(database)/documents/files/$(fileId)) &&
+          get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    // 5. Publication Password Secrets
+    match /publicationSecrets/{fileId} {
+      allow get: if isValidId(fileId) &&
+        exists(/databases/$(database)/documents/files/$(fileId)) && (
+          get(/databases/$(database)/documents/files/$(fileId)).data.publicationStatus == 'public' ||
+          get(/databases/$(database)/documents/files/$(fileId)).data.publicationStatus == 'unlisted' ||
+          (isSignedIn() && existing().ownerId == request.auth.uid)
+        );
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(fileId) &&
+        isValidPublicationSecret(incoming(), fileId) &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/files/$(fileId)) &&
+        get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid;
+      allow update: if isVerifiedUser() &&
+        isValidId(fileId) &&
+        existing().ownerId == request.auth.uid &&
+        isValidPublicationSecret(incoming(), fileId) &&
+        incoming().fileId == existing().fileId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().updatedAt == request.time;
+      allow delete: if isVerifiedUser() && isValidId(fileId) && existing().ownerId == request.auth.uid;
+    }
+
+    // 6. Share Links
+    match /shares/{shareToken} {
+      allow get: if isValidId(shareToken) && (existing().enabled == true || (isSignedIn() && existing().ownerId == request.auth.uid));
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() &&
+        isValidId(shareToken) &&
+        isValidShareLink(incoming(), shareToken) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(shareToken) &&
+        existing().ownerId == request.auth.uid &&
+        isValidShareLink(incoming(), shareToken) &&
+        incoming().shareToken == existing().shareToken &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'resourceType', 'resourceId', 'resourceIds', 'items', 'title', 'permission', 'enabled', 'expiresAt', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(shareToken) && existing().ownerId == request.auth.uid;
+    }
+
+    // 7. Moderation Reports
+    match /reports/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && existing().reporterUid == request.auth.uid;
+      allow list: if isSignedIn() && existing().reporterUid == request.auth.uid;
+      allow create: if isVerifiedUser() &&
+        isValidId(reportId) &&
+        isValidFileReport(incoming(), reportId) &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/files/$(incoming().fileId));
+      allow update, delete: if false;
+    }
+
+    // 8. Connection probe doc
+    match /test/{docId} {
+      allow get: if isSignedIn() && docId == 'connection';
+      allow list, write: if false;
+    }
+  }
+}

@@ -135,9 +135,7 @@ export function FilePreviewModal({
       try {
         const url = resolveStreamUrl
           ? await resolveStreamUrl(file, false)
-          : publicShareToken
-          ? `/api/public/share/${encodeURIComponent(publicShareToken)}/file/${encodeURIComponent(file.storageKey)}`
-          : await getSignedStreamUrl(file.storageKey, file.name, file.mimeType, false);
+          : await getSignedStreamUrl(file.storageKey || file.id, file.name, file.mimeType, false);
 
         if (cancelled) return;
         setStreamUrl(url);
@@ -193,9 +191,7 @@ export function FilePreviewModal({
     try {
       const url = resolveStreamUrl
         ? await resolveStreamUrl(file, true)
-        : publicShareToken
-        ? `/api/public/share/${encodeURIComponent(publicShareToken)}/file/${encodeURIComponent(file.storageKey)}?download=1`
-        : await getSignedStreamUrl(file.storageKey, file.name, file.mimeType, true);
+        : await getSignedStreamUrl(file.storageKey || file.id, file.name, file.mimeType, true);
       triggerDownloadUrl(url, file.name);
     } catch {
       // handled gracefully

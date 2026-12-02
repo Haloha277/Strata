@@ -1,3 +1,20 @@
+import { zipSync } from 'fflate';
+import {
+  Bytes,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { classifyCategory, generateId, getExtension, sanitizeInputName } from '../lib/fileUtils';
 import type {
   FileAnalyticsPayload,
   FileCategory,
@@ -5,11 +22,13 @@ import type {
   GlobalDiscoveryResponse,
   GlobalSortOption,
   OwnerPublicationItem,
+  PublicFileCard,
   PublicFileDetailsResponse,
   PublicProfilePayload,
+  PublicPublisherSummary,
   PublicSharePayload,
 } from '../types/storage';
-import { apiFetch, getCsrfToken } from './vaultApi';
+import { hashPublicationPassword, mapFileDoc, toIsoString } from './vaultApi';
 
 export interface UploadResult {
   storageKey: string;
@@ -19,11 +38,58 @@ export interface UploadResult {
   file?: FileRecord;
 }
 
-// Direct upload <= 10 MiB; > 10 MiB uses R2 multipart upload with mandatory >= 5 MiB non-final parts
-const DIRECT_UPLOAD_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MiB
-const R2_CHUNK_SIZE_BYTES = 5 * 1024 * 1024; // 5 MiB (Cloudflare R2 minimum part size)
+const FIRESTORE_CHUNK_SIZE_BYTES = 450 * 1024; // 450 KiB (safely below Firestore 1 MiB document ceiling)
+const MAX_FREE_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MiB per file
+const MAX_ZIP_FILES = 50;
+const MAX_ZIP_TOTAL_BYTES = 35 * 1024 * 1024;
 
-const ticketCache = new Map<string, { ticket: string; expiresAt: number }>();
+const blobUrlCache = new Map<string, string>();
+const unlockedFileSessionTokens = new Map<string, string>();
+
+async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array> {
+  let chunksSnap;
+  try {
+    chunksSnap = await getDocs(collection(db, 'files', fileId, 'chunks'));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `files/${fileId}/chunks`);
+  }
+
+  const ordered = chunksSnap.docs
+    .map((d) => {
+      const raw = d.data() as { index?: number; data?: Bytes | Uint8Array };
+      const bytes =
+        raw.data && typeof (raw.data as Bytes).toUint8Array === 'function'
+          ? (raw.data as Bytes).toUint8Array()
+          : raw.data instanceof Uint8Array
+          ? raw.data
+          : new Uint8Array(0);
+      return { index: Number(raw.index || 0), bytes };
+    })
+    .sort((a, b) => a.index - b.index);
+
+  let totalLen = 0;
+  for (const c of ordered) totalLen += c.bytes.length;
+  const combined = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const c of ordered) {
+    combined.set(c.bytes, offset);
+    offset += c.bytes.length;
+  }
+  return combined;
+}
+
+async function getBlobUrlForFile(fileId: string, mimeType: string): Promise<string> {
+  const cached = blobUrlCache.get(fileId);
+  if (cached) return cached;
+
+  const bytes = await readFileBytesFromFirestore(fileId);
+  const safeBytes = new Uint8Array(bytes.byteLength);
+  safeBytes.set(bytes);
+  const blob = new Blob([safeBytes], { type: mimeType || 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  blobUrlCache.set(fileId, url);
+  return url;
+}
 
 export async function uploadFileToVault(
   file: File,
@@ -33,180 +99,142 @@ export async function uploadFileToVault(
     signal?: AbortSignal;
   }
 ): Promise<UploadResult> {
-  const csrfToken = getCsrfToken();
+  const current = auth.currentUser;
+  if (!current) {
+    throw new Error('Authentication required. Please sign in with Google.');
+  }
+  if (file.size > MAX_FREE_FILE_SIZE_BYTES) {
+    throw new Error('File exceeds the 10 MB per-file free-tier limit.');
+  }
+  if (options.signal?.aborted) {
+    throw new DOMException('Upload cancelled', 'AbortError');
+  }
+
+  const fileId = generateId('fil');
+  const cleanName = sanitizeInputName(file.name, 255);
+  const ext = getExtension(cleanName);
+  const mimeType = (file.type || 'application/octet-stream').slice(0, 160);
+  const category = classifyCategory(cleanName, mimeType);
   const folderId = options.folderId || 'root';
 
-  if (file.size <= DIRECT_UPLOAD_THRESHOLD_BYTES) {
-    return new Promise<UploadResult>((resolve, reject) => {
-      if (options.signal?.aborted) {
-        reject(new DOMException('Upload cancelled', 'AbortError'));
-        return;
-      }
+  const arrayBuffer = await file.arrayBuffer();
+  const fullBytes = new Uint8Array(arrayBuffer);
+  const chunkCount = Math.max(1, Math.ceil(fullBytes.length / FIRESTORE_CHUNK_SIZE_BYTES));
 
-      const xhr = new XMLHttpRequest();
-      const formData = new FormData();
-      formData.append('fileName', file.name);
-      formData.append('folderId', folderId);
-      formData.append('file', file, file.name);
-
-      const onAbort = () => {
-        xhr.abort();
-        reject(new DOMException('Upload cancelled', 'AbortError'));
-      };
-
-      options.signal?.addEventListener('abort', onAbort, { once: true });
-
-      xhr.open('POST', '/api/upload', true);
-      xhr.withCredentials = true;
-      if (csrfToken) {
-        xhr.setRequestHeader('X-CSRF-Token', csrfToken);
-      }
-
-      xhr.upload.onprogress = (evt) => {
-        if (evt.lengthComputable) {
-          options.onProgress(evt.loaded, evt.total);
-        }
-      };
-
-      xhr.onload = () => {
-        options.signal?.removeEventListener('abort', onAbort);
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            const data = JSON.parse(xhr.responseText) as UploadResult;
-            options.onProgress(file.size, file.size);
-            resolve(data);
-          } catch {
-            reject(new Error('Invalid upload response from server.'));
-          }
-        } else {
-          let message = `Upload failed (${xhr.status})`;
-          try {
-            const errJson = JSON.parse(xhr.responseText) as { error?: string };
-            if (errJson.error) message = errJson.error;
-          } catch {
-            // ignore
-          }
-          reject(new Error(message));
-        }
-      };
-
-      xhr.onerror = () => {
-        options.signal?.removeEventListener('abort', onAbort);
-        reject(new Error('Network error occurred while uploading file.'));
-      };
-
-      xhr.send(formData);
-    });
+  let publisherDisplayName = current.displayName || 'Vault User';
+  let publisherUsername = '';
+  let publisherPhotoURL = current.photoURL || '';
+  try {
+    const userSnap = await getDoc(doc(db, 'users', current.uid));
+    if (userSnap.exists()) {
+      const u = userSnap.data();
+      publisherDisplayName = String(u.displayName || publisherDisplayName);
+      publisherUsername = String(u.username || '');
+      publisherPhotoURL = String(u.photoURL || publisherPhotoURL);
+    }
+  } catch {
+    // ignore fallback
   }
 
-  // R2 Multipart Chunked Upload (> 10 MiB up to 500 MiB free-tier single-file limit)
-  const initRes = await apiFetch('/api/upload/init', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      fileName: file.name,
-      mimeType: file.type || 'application/octet-stream',
-      totalSize: file.size,
-      folderId,
-    }),
-    signal: options.signal,
-  });
-
-  if (!initRes.ok) {
-    const err = (await initRes.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || `Failed to initialize upload (${initRes.status})`);
-  }
-
-  const { uploadId } = (await initRes.json()) as { uploadId: string };
-  let offset = 0;
-  let partNumber = 1;
+  const nowIso = new Date().toISOString();
 
   try {
-    while (offset < file.size) {
+    await setDoc(doc(db, 'files', fileId), {
+      id: fileId,
+      ownerId: current.uid,
+      folderId,
+      name: cleanName,
+      extension: ext,
+      mimeType,
+      category,
+      size: fullBytes.length,
+      storageKey: fileId,
+      chunkCount,
+      isFavorite: false,
+      isShared: false,
+      shareToken: '',
+      description: '',
+      publicationStatus: 'private',
+      passwordProtected: false,
+      allowDownload: true,
+      publishedAt: '',
+      viewCount: 0,
+      downloadCount: 0,
+      publisherDisplayName: publisherDisplayName.slice(0, 100),
+      publisherUsername: publisherUsername.slice(0, 40),
+      publisherPhotoURL: publisherPhotoURL.slice(0, 1024),
+      lastAccessedAt: nowIso,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `files/${fileId}`);
+  }
+
+  try {
+    for (let i = 0; i < chunkCount; i += 1) {
       if (options.signal?.aborted) {
         throw new DOMException('Upload cancelled', 'AbortError');
       }
-      const end = Math.min(offset + R2_CHUNK_SIZE_BYTES, file.size);
-      const slice = file.slice(offset, end);
+      const start = i * FIRESTORE_CHUNK_SIZE_BYTES;
+      const end = Math.min(fullBytes.length, start + FIRESTORE_CHUNK_SIZE_BYTES);
+      const slice = fullBytes.subarray(start, end);
+      const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
 
-      let attempt = 0;
-      let chunkDone = false;
-      while (!chunkDone && attempt < 3) {
-        attempt += 1;
-        try {
-          const chunkRes = await apiFetch(
-            `/api/upload/chunk/${encodeURIComponent(uploadId)}?partNumber=${partNumber}`,
-            {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/octet-stream' },
-              body: slice,
-              signal: options.signal,
-            }
-          );
-          if (!chunkRes.ok) {
-            const err = (await chunkRes.json().catch(() => ({}))) as { error?: string };
-            throw new Error(err.error || `Chunk upload failed (${chunkRes.status})`);
-          }
-          chunkDone = true;
-        } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') throw err;
-          if (attempt >= 3) throw err;
-          await new Promise((r) => setTimeout(r, 400 * attempt));
-        }
-      }
+      await setDoc(doc(db, 'files', fileId, 'chunks', chunkDocId), {
+        ownerId: current.uid,
+        index: i,
+        data: Bytes.fromUint8Array(slice),
+      });
 
-      offset = end;
-      partNumber += 1;
-      options.onProgress(offset, file.size);
+      options.onProgress(end, Math.max(1, fullBytes.length));
     }
-
-    const completeRes = await apiFetch(`/api/upload/complete/${encodeURIComponent(uploadId)}`, {
-      method: 'POST',
-      signal: options.signal,
-    });
-
-    if (!completeRes.ok) {
-      const err = (await completeRes.json().catch(() => ({}))) as { error?: string };
-      throw new Error(err.error || `Upload finalization failed (${completeRes.status})`);
-    }
-
-    return (await completeRes.json()) as UploadResult;
   } catch (err) {
-    await apiFetch(`/api/upload/cancel/${encodeURIComponent(uploadId)}`, {
-      method: 'DELETE',
-    }).catch(() => undefined);
-    throw err;
+    // Roll back partial file on failure/abort
+    await deleteDoc(doc(db, 'files', fileId)).catch(() => undefined);
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    handleFirestoreError(err, OperationType.CREATE, `files/${fileId}/chunks`);
   }
+
+  options.onProgress(file.size, file.size);
+
+  return {
+    storageKey: fileId,
+    size: fullBytes.length,
+    mimeType,
+    fileName: cleanName,
+    file: {
+      id: fileId,
+      ownerId: current.uid,
+      folderId,
+      name: cleanName,
+      extension: ext,
+      mimeType,
+      category,
+      size: fullBytes.length,
+      storageKey: fileId,
+      isFavorite: false,
+      isShared: false,
+      shareToken: '',
+      description: '',
+      publicationStatus: 'private',
+      passwordProtected: false,
+      allowDownload: true,
+      publishedAt: '',
+      lastAccessedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  };
 }
 
 export async function getSignedStreamUrl(
   storageKey: string,
-  fileName: string,
+  _fileName: string,
   mimeType: string,
-  download = false
+  _download = false
 ): Promise<string> {
-  const cacheKey = `${storageKey}:${fileName}`;
-  const cached = ticketCache.get(cacheKey);
-  let ticket = '';
-
-  if (cached && cached.expiresAt > Date.now() + 15_000) {
-    ticket = cached.ticket;
-  } else {
-    const res = await apiFetch('/api/files/ticket', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ storageKey, fileName, mimeType }),
-    });
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(err.error || 'Could not authorize file stream.');
-    }
-    const data = (await res.json()) as { ticket: string };
-    ticket = data.ticket;
-    ticketCache.set(cacheKey, { ticket, expiresAt: Date.now() + 240_000 });
-  }
-
-  return `/api/files/stream?ticket=${encodeURIComponent(ticket)}${download ? '&download=1' : ''}`;
+  return getBlobUrlForFile(storageKey, mimeType);
 }
 
 export function triggerDownloadUrl(url: string, filename?: string): void {
@@ -224,7 +252,7 @@ export async function downloadSingleFile(
   fileName: string,
   mimeType: string
 ): Promise<void> {
-  const url = await getSignedStreamUrl(storageKey, fileName, mimeType, true);
+  const url = await getBlobUrlForFile(storageKey, mimeType);
   triggerDownloadUrl(url, fileName);
 }
 
@@ -232,49 +260,186 @@ export async function downloadZipArchive(
   items: Array<{ storageKey: string; name: string }>,
   archiveName: string
 ): Promise<void> {
-  const res = await apiFetch('/api/files/zip-ticket', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ items, archiveName }),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to prepare ZIP archive.');
+  if (items.length === 0) throw new Error('No files selected.');
+  if (items.length > MAX_ZIP_FILES) {
+    throw new Error(`ZIP archive is limited to ${MAX_ZIP_FILES} files at once.`);
   }
-  const { ticket } = (await res.json()) as { ticket: string };
-  triggerDownloadUrl(`/api/files/zip?ticket=${encodeURIComponent(ticket)}`, archiveName);
+
+  const zipInput: Record<string, Uint8Array> = {};
+  const usedNames = new Map<string, number>();
+  let totalBytes = 0;
+
+  for (const item of items) {
+    const bytes = await readFileBytesFromFirestore(item.storageKey);
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error('Selected files exceed the 35 MB ZIP archive ceiling.');
+    }
+
+    let entryName = sanitizeInputName(item.name, 180);
+    const seenCount = usedNames.get(entryName) || 0;
+    usedNames.set(entryName, seenCount + 1);
+    if (seenCount > 0) {
+      entryName = `${seenCount + 1}_${entryName}`;
+    }
+    zipInput[entryName] = bytes;
+  }
+
+  const zipped = zipSync(zipInput, { level: 0 });
+  const zipBytes = new Uint8Array(zipped.byteLength);
+  zipBytes.set(zipped);
+  const blobUrl = URL.createObjectURL(new Blob([zipBytes], { type: 'application/zip' }));
+  triggerDownloadUrl(blobUrl, archiveName.endsWith('.zip') ? archiveName : `${archiveName}.zip`);
 }
 
 export async function fetchPublicShare(shareToken: string): Promise<PublicSharePayload> {
-  const res = await apiFetch(`/api/public/share/${encodeURIComponent(shareToken)}`, { method: 'GET' });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Shared resource unavailable.');
+  let snap;
+  try {
+    snap = await getDoc(doc(db, 'shares', shareToken));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `shares/${shareToken}`);
   }
-  return (await res.json()) as PublicSharePayload;
+
+  if (!snap.exists()) {
+    throw new Error('Share link does not exist or has been revoked.');
+  }
+
+  const data = snap.data() as Record<string, unknown>;
+  if (!data.enabled) {
+    throw new Error('This share link is currently disabled.');
+  }
+  const expiresAt = String(data.expiresAt || '');
+  if (expiresAt && !Number.isNaN(Date.parse(expiresAt)) && Date.parse(expiresAt) < Date.now()) {
+    throw new Error('This share link has expired.');
+  }
+
+  const items = Array.isArray(data.items)
+    ? (data.items as Array<Record<string, unknown>>).map((item) => ({
+        fileId: String(item.fileId || ''),
+        storageKey: String(item.storageKey || item.fileId || ''),
+        name: String(item.name || 'file'),
+        mimeType: String(item.mimeType || 'application/octet-stream'),
+        size: Number(item.size || 0),
+        extension: String(item.extension || ''),
+        category: (item.category as FileCategory) || 'other',
+      }))
+    : [];
+
+  return {
+    shareToken,
+    resourceType: (data.resourceType as 'file' | 'folder' | 'collection') || 'file',
+    title: String(data.title || 'Shared Files'),
+    permission: data.permission === 'view' ? 'view' : 'download',
+    expiresAt,
+    updatedAt: toIsoString(data.updatedAt),
+    items,
+  };
+}
+
+export async function getShareFileStreamUrl(
+  storageKey: string,
+  mimeType: string
+): Promise<string> {
+  return getBlobUrlForFile(storageKey, mimeType);
 }
 
 // ============================================================================
 // GLOBAL PUBLIC DISCOVERY, PUBLICATIONS, ANALYTICS, PROFILES & REPORTING
 // ============================================================================
 
+function toPublicCard(id: string, data: Record<string, unknown>): PublicFileCard {
+  const username = String(data.publisherUsername || '');
+  const displayName = String(data.publisherDisplayName || 'Creator');
+  const photoURL = String(data.publisherPhotoURL || '');
+
+  return {
+    fileId: id,
+    ownerId: String(data.ownerId || ''),
+    name: String(data.name || 'file'),
+    extension: String(data.extension || ''),
+    mimeType: String(data.mimeType || 'application/octet-stream'),
+    category: (data.category as FileCategory) || 'other',
+    size: Number(data.size || 0),
+    description: String(data.description || ''),
+    publicationStatus: (data.publicationStatus as 'private' | 'unlisted' | 'public') || 'private',
+    passwordProtected: Boolean(data.passwordProtected),
+    allowDownload: Boolean(data.allowDownload ?? true),
+    publishedAt: String(data.publishedAt || toIsoString(data.createdAt)),
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt),
+    viewCount: Number(data.viewCount || 0),
+    downloadCount: Number(data.downloadCount || 0),
+    publisher: {
+      uid: String(data.ownerId || ''),
+      username: username || String(data.ownerId || '').slice(0, 12),
+      displayName,
+      photoURL,
+      discoverable: true,
+    },
+    thumbnailUrl: null,
+  };
+}
+
 export async function fetchMyPublications(): Promise<OwnerPublicationItem[]> {
-  const res = await apiFetch('/api/publications/mine', { method: 'GET' });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to load your publications.');
+  const current = auth.currentUser;
+  if (!current) throw new Error('Authentication required.');
+
+  let snap;
+  try {
+    snap = await getDocs(query(collection(db, 'files'), where('ownerId', '==', current.uid)));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'files/mine');
   }
-  const data = (await res.json()) as { items: OwnerPublicationItem[] };
-  return data.items || [];
+
+  return snap.docs
+    .map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      return {
+        fileId: d.id,
+        ownerId: String(data.ownerId || ''),
+        storageKey: String(data.storageKey || d.id),
+        name: String(data.name || 'file'),
+        extension: String(data.extension || ''),
+        mimeType: String(data.mimeType || 'application/octet-stream'),
+        category: (data.category as FileCategory) || 'other',
+        size: Number(data.size || 0),
+        description: String(data.description || ''),
+        publicationStatus: (data.publicationStatus as 'private' | 'unlisted' | 'public') || 'private',
+        passwordProtected: Boolean(data.passwordProtected),
+        allowDownload: Boolean(data.allowDownload ?? true),
+        publishedAt: String(data.publishedAt || ''),
+        createdAt: toIsoString(data.createdAt),
+        updatedAt: toIsoString(data.updatedAt),
+        viewCount: Number(data.viewCount || 0),
+        downloadCount: Number(data.downloadCount || 0),
+      };
+    })
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 export async function fetchFileAnalytics(fileId: string): Promise<FileAnalyticsPayload> {
-  const res = await apiFetch(`/api/publications/${encodeURIComponent(fileId)}/analytics`, { method: 'GET' });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to load file analytics.');
+  let snap;
+  try {
+    snap = await getDoc(doc(db, 'files', fileId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `files/${fileId}`);
   }
-  return (await res.json()) as FileAnalyticsPayload;
+  if (!snap.exists()) throw new Error('File not found.');
+  const data = snap.data() as Record<string, unknown>;
+  const totalViews = Number(data.viewCount || 0);
+  const totalDownloads = Number(data.downloadCount || 0);
+  const conversionRate = totalViews > 0 ? Math.round((totalDownloads / totalViews) * 100) : 0;
+
+  return {
+    fileId,
+    fileName: String(data.name || 'File'),
+    publicationStatus: (data.publicationStatus as 'private' | 'unlisted' | 'public') || 'private',
+    totalViews,
+    totalDownloads,
+    conversionRate,
+    recentActivity: [],
+    dailyTrends: [],
+  };
 }
 
 export async function fetchGlobalDiscovery(params: {
@@ -285,81 +450,192 @@ export async function fetchGlobalDiscovery(params: {
   limit?: number;
   includeDiscovery?: boolean;
 }): Promise<GlobalDiscoveryResponse> {
-  const sp = new URLSearchParams();
-  if (params.q) sp.set('q', params.q);
-  if (params.category && params.category !== 'all') sp.set('category', params.category);
-  if (params.sort) sp.set('sort', params.sort);
-  if (params.page) sp.set('page', String(params.page));
-  if (params.limit) sp.set('limit', String(params.limit));
-  if (params.includeDiscovery) sp.set('includeDiscovery', '1');
-
-  const res = await apiFetch(`/api/global/files?${sp.toString()}`, { method: 'GET' });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Failed to load Global files.');
+  let snap;
+  try {
+    snap = await getDocs(query(collection(db, 'files'), where('publicationStatus', '==', 'public')));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'files/public');
   }
-  return (await res.json()) as GlobalDiscoveryResponse;
+
+  const allPublic = snap.docs.map((d) => toPublicCard(d.id, d.data() as Record<string, unknown>));
+
+  const qLower = (params.q || '').trim().toLowerCase();
+  const filtered = allPublic.filter((item) => {
+    if (params.category && params.category !== 'all' && item.category !== params.category) {
+      return false;
+    }
+    if (qLower) {
+      const hay = `${item.name} ${item.description} ${item.publisher.displayName} ${item.category}`.toLowerCase();
+      if (!hay.includes(qLower)) return false;
+    }
+    return true;
+  });
+
+  const sortBy = params.sort || 'recent_published';
+  filtered.sort((a, b) => {
+    if (sortBy === 'most_downloaded') return b.downloadCount - a.downloadCount;
+    if (sortBy === 'most_popular') return b.viewCount + b.downloadCount * 2 - (a.viewCount + a.downloadCount * 2);
+    if (sortBy === 'recent_updated') return b.updatedAt.localeCompare(a.updatedAt);
+    if (sortBy === 'name_asc') return a.name.localeCompare(b.name);
+    if (sortBy === 'name_desc') return b.name.localeCompare(a.name);
+    return (b.publishedAt || b.createdAt).localeCompare(a.publishedAt || a.createdAt);
+  });
+
+  const page = Math.max(1, params.page || 1);
+  const limit = Math.max(1, params.limit || 24);
+  const start = (page - 1) * limit;
+  const items = filtered.slice(start, start + limit);
+  const total = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+
+  const response: GlobalDiscoveryResponse = {
+    items,
+    total,
+    page,
+    limit,
+    totalPages,
+    hasMore: page < totalPages,
+  };
+
+  if (params.includeDiscovery) {
+    const trending = [...allPublic]
+      .sort((a, b) => b.viewCount + b.downloadCount * 2 - (a.viewCount + a.downloadCount * 2))
+      .slice(0, 6);
+    const recentlyPublished = [...allPublic]
+      .sort((a, b) => (b.publishedAt || b.createdAt).localeCompare(a.publishedAt || a.createdAt))
+      .slice(0, 6);
+    const popular = [...allPublic]
+      .sort((a, b) => b.downloadCount - a.downloadCount)
+      .slice(0, 6);
+    const recentlyUpdated = [...allPublic]
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 6);
+
+    response.discovery = {
+      trending,
+      recentlyPublished,
+      popular,
+      recentlyUpdated,
+      featuredCategories: [],
+      totalPublicFiles: allPublic.length,
+    };
+  }
+
+  return response;
 }
 
 export async function fetchGlobalSuggestions(q: string): Promise<string[]> {
   if (!q.trim()) return [];
-  const res = await apiFetch(`/api/global/suggestions?q=${encodeURIComponent(q.trim())}`, { method: 'GET' });
-  if (!res.ok) return [];
-  const data = (await res.json()) as { suggestions?: string[] };
-  return data.suggestions || [];
+  const res = await fetchGlobalDiscovery({ q, limit: 8 });
+  return Array.from(new Set(res.items.map((i) => i.name))).slice(0, 8);
 }
 
 export async function fetchPublicFileDetails(
   fileId: string,
   unlockToken?: string | null
 ): Promise<PublicFileDetailsResponse> {
-  const headers: Record<string, string> = {};
-  if (unlockToken) headers['x-unlock-token'] = unlockToken;
-  const res = await apiFetch(`/api/public/files/${encodeURIComponent(fileId)}`, {
-    method: 'GET',
-    headers,
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'File unavailable or private.');
+  let snap;
+  try {
+    snap = await getDoc(doc(db, 'files', fileId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `files/${fileId}`);
   }
-  return (await res.json()) as PublicFileDetailsResponse;
+
+  if (!snap.exists()) {
+    throw new Error('File unavailable or private.');
+  }
+
+  const card = toPublicCard(snap.id, snap.data() as Record<string, unknown>);
+  const isOwner = Boolean(auth.currentUser && auth.currentUser.uid === card.ownerId);
+  const sessionToken = unlockedFileSessionTokens.get(fileId);
+  const unlocked =
+    !card.passwordProtected ||
+    isOwner ||
+    Boolean(unlockToken && sessionToken && unlockToken === sessionToken);
+
+  let streamUrl: string | null = null;
+  let downloadUrl: string | null = null;
+  if (unlocked) {
+    streamUrl = await getBlobUrlForFile(fileId, card.mimeType);
+    if (card.allowDownload) {
+      downloadUrl = streamUrl;
+    }
+  }
+
+  return {
+    file: card,
+    requiresPassword: card.passwordProtected && !isOwner,
+    unlocked,
+    streamUrl,
+    downloadUrl,
+  };
 }
 
 export async function unlockProtectedPublicFile(
   fileId: string,
   password: string
 ): Promise<{ unlocked: boolean; unlockToken: string; streamUrl: string; downloadUrl: string | null }> {
-  const res = await apiFetch(`/api/public/files/${encodeURIComponent(fileId)}/unlock`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Invalid password.');
+  let secretSnap;
+  try {
+    secretSnap = await getDoc(doc(db, 'publicationSecrets', fileId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `publicationSecrets/${fileId}`);
   }
-  return (await res.json()) as {
-    unlocked: boolean;
-    unlockToken: string;
-    streamUrl: string;
-    downloadUrl: string | null;
+
+  if (!secretSnap.exists()) {
+    throw new Error('Password protection configuration was not found.');
+  }
+
+  const secretData = secretSnap.data() as { salt?: string; hash?: string };
+  const candidate = await hashPublicationPassword(secretData.salt || '', password);
+  if (candidate !== secretData.hash) {
+    throw new Error('Incorrect password.');
+  }
+
+  const token = `unl_${crypto.randomUUID()}`;
+  unlockedFileSessionTokens.set(fileId, token);
+
+  const fileSnap = await getDoc(doc(db, 'files', fileId));
+  const fileData = (fileSnap.data() || {}) as Record<string, unknown>;
+  const streamUrl = await getBlobUrlForFile(fileId, String(fileData.mimeType || 'application/octet-stream'));
+
+  return {
+    unlocked: true,
+    unlockToken: token,
+    streamUrl,
+    downloadUrl: fileData.allowDownload !== false ? streamUrl : null,
   };
+}
+
+export async function getPublicFileStreamUrl(fileId: string, mimeType: string): Promise<string> {
+  return getBlobUrlForFile(fileId, mimeType);
 }
 
 export async function recordPublicFileView(
   fileId: string,
-  unlockToken?: string | null
+  _unlockToken?: string | null
 ): Promise<{ viewCount: number; downloadCount: number } | null> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (unlockToken) headers['x-unlock-token'] = unlockToken;
-  const res = await apiFetch(`/api/public/files/${encodeURIComponent(fileId)}/view`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ unlockToken: unlockToken || '' }),
-  });
-  if (!res.ok) return null;
-  return (await res.json()) as { viewCount: number; downloadCount: number };
+  if (!auth.currentUser?.emailVerified) return null;
+  try {
+    await updateDoc(doc(db, 'files', fileId), {
+      viewCount: increment(1),
+    });
+    const snap = await getDoc(doc(db, 'files', fileId));
+    const data = (snap.data() || {}) as Record<string, unknown>;
+    return {
+      viewCount: Number(data.viewCount || 0),
+      downloadCount: Number(data.downloadCount || 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function recordPublicFileDownload(fileId: string): Promise<void> {
+  if (!auth.currentUser?.emailVerified) return;
+  await updateDoc(doc(db, 'files', fileId), {
+    downloadCount: increment(1),
+  }).catch(() => undefined);
 }
 
 export async function reportPublicFile(
@@ -367,25 +643,89 @@ export async function reportPublicFile(
   reason: string,
   details: string
 ): Promise<{ reported: boolean; reportId: string }> {
-  const res = await apiFetch(`/api/public/files/${encodeURIComponent(fileId)}/report`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reason, details }),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Could not submit report.');
+  const current = auth.currentUser;
+  if (!current) {
+    throw new Error('Please sign in with Google to submit a file report.');
   }
-  return (await res.json()) as { reported: boolean; reportId: string };
+  const reportId = generateId('rpt');
+  try {
+    await setDoc(doc(db, 'reports', reportId), {
+      id: reportId,
+      fileId,
+      reporterUid: current.uid,
+      reason: sanitizeInputName(reason, 100),
+      details: details.slice(0, 1000),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `reports/${reportId}`);
+  }
+  return { reported: true, reportId };
 }
 
 export async function fetchPublicPublisherProfile(identifier: string): Promise<PublicProfilePayload> {
-  const res = await apiFetch(`/api/public/profiles/${encodeURIComponent(identifier)}`, {
-    method: 'GET',
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || 'Publisher profile unavailable.');
+  let profileDoc: PublicPublisherSummary | null = null;
+
+  try {
+    const byUid = await getDoc(doc(db, 'publicProfiles', identifier));
+    if (byUid.exists()) {
+      const d = byUid.data() as Record<string, unknown>;
+      profileDoc = {
+        uid: byUid.id,
+        username: String(d.username || ''),
+        displayName: String(d.displayName || 'Creator'),
+        photoURL: String(d.photoURL || ''),
+        bio: String(d.bio || ''),
+        discoverable: Boolean(d.discoverable ?? true),
+      };
+    } else {
+      const byUsernameSnap = await getDocs(
+        query(collection(db, 'publicProfiles'), where('discoverable', '==', true))
+      );
+      const matched = byUsernameSnap.docs.find(
+        (d) => String(d.data().username || '').toLowerCase() === identifier.toLowerCase()
+      );
+      if (matched) {
+        const d = matched.data() as Record<string, unknown>;
+        profileDoc = {
+          uid: matched.id,
+          username: String(d.username || ''),
+          displayName: String(d.displayName || 'Creator'),
+          photoURL: String(d.photoURL || ''),
+          bio: String(d.bio || ''),
+          discoverable: Boolean(d.discoverable ?? true),
+        };
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `publicProfiles/${identifier}`);
   }
-  return (await res.json()) as PublicProfilePayload;
+
+  if (!profileDoc) {
+    throw new Error('Publisher profile unavailable.');
+  }
+
+  let filesSnap;
+  try {
+    filesSnap = await getDocs(
+      query(collection(db, 'files'), where('publicationStatus', '==', 'public'))
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'files/public-by-publisher');
+  }
+
+  const pubFiles = filesSnap.docs
+    .map((d) => toPublicCard(d.id, d.data() as Record<string, unknown>))
+    .filter((f) => f.ownerId === profileDoc!.uid)
+    .sort((a, b) => (b.publishedAt || b.createdAt).localeCompare(a.publishedAt || a.createdAt));
+
+  return {
+    profile: profileDoc,
+    stats: {
+      publicFileCount: pubFiles.length,
+      totalDownloads: pubFiles.reduce((acc, f) => acc + f.downloadCount, 0),
+      totalViews: pubFiles.reduce((acc, f) => acc + f.viewCount, 0),
+    },
+    files: pubFiles,
+  };
 }

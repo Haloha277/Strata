@@ -24,6 +24,8 @@ import { SharedView } from './components/SharedView';
 import { ShareModal } from './components/ShareModal';
 import { ToastContainer } from './components/ToastContainer';
 import { UploadQueueDrawer } from './components/UploadQueueDrawer';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth } from './lib/firebase';
 import { generateId, getPublicFileUrl, getShareUrl } from './lib/fileUtils';
 import { getDictionary } from './lib/i18n';
 import {
@@ -36,7 +38,7 @@ import {
   deleteAccountDataAndVault,
   deleteFilesBatch,
   deleteFolderCascade,
-  fetchCurrentSession,
+  ensureUserProfile,
   fetchVaultState,
   logoutAccount,
   moveFilesBatch,
@@ -54,6 +56,8 @@ import {
 import {
   downloadSingleFile,
   downloadZipArchive,
+  getPublicFileStreamUrl,
+  recordPublicFileDownload,
   recordPublicFileView,
   triggerDownloadUrl,
   uploadFileToVault,
@@ -217,22 +221,35 @@ export default function App() {
     }
   }, []);
 
-  // Hydrate HTTP-only session cookie on startup
+  // Hydrate persistent Firebase Auth session on startup
   useEffect(() => {
     let active = true;
-    void fetchCurrentSession()
-      .then((res) => {
-        if (!active) return;
-        setProfile(res.user);
-        setAuthReady(true);
-      })
-      .catch(() => {
-        if (!active) return;
+    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+      if (!active) return;
+      if (!firebaseUser || !firebaseUser.emailVerified) {
         setProfile(null);
         setAuthReady(true);
-      });
+        return;
+      }
+
+      void ensureUserProfile(firebaseUser)
+        .then((userProfile) => {
+          if (!active) return;
+          setProfile(userProfile);
+          setDataError(null);
+        })
+        .catch((err) => {
+          if (!active) return;
+          setDataError(err instanceof Error ? err.message : 'Failed to load user profile.');
+        })
+        .finally(() => {
+          if (active) setAuthReady(true);
+        });
+    });
+
     return () => {
       active = false;
+      unsubscribe();
     };
   }, []);
 
@@ -583,8 +600,7 @@ export default function App() {
           files: [rec],
           index: 0,
           allowDownload: card.allowDownload,
-          resolveStreamUrl: async (_f, download) =>
-            `/api/public/files/${encodeURIComponent(card.fileId)}/stream${download ? '?download=1' : ''}`,
+          resolveStreamUrl: async () => getPublicFileStreamUrl(card.fileId, card.mimeType),
         });
         return;
       }
@@ -597,10 +613,9 @@ export default function App() {
           pushToast('info', 'Downloads disabled', 'The publisher disabled downloads for this file.');
           return;
         }
-        triggerDownloadUrl(
-          `/api/public/files/${encodeURIComponent(card.fileId)}/stream?download=1`,
-          card.name
-        );
+        const url = await getPublicFileStreamUrl(card.fileId, card.mimeType);
+        triggerDownloadUrl(url, card.name);
+        void recordPublicFileDownload(card.fileId);
         setPubRefreshSignal((n) => n + 1);
         return;
       }

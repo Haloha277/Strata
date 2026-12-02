@@ -1,4 +1,20 @@
-import { sanitizeInputName } from '../lib/fileUtils';
+import { signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../lib/firebase';
+import { classifyCategory, generateId, getExtension, sanitizeInputName } from '../lib/fileUtils';
 import type {
   FileCategory,
   FileRecord,
@@ -20,142 +36,284 @@ export interface GlobalQuotaInfo {
   limitBytes: number;
 }
 
-// Held strictly in JS module memory (never localStorage) for CSRF defense
-let inMemoryCsrfToken: string | null = null;
-
-export function setCsrfToken(token: string | null): void {
-  inMemoryCsrfToken = token || null;
-}
-
-export function getCsrfToken(): string | null {
-  return inMemoryCsrfToken;
-}
-
-export async function apiFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  const method = (init.method || 'GET').toUpperCase();
-  const headers = new Headers(init.headers);
-  if (inMemoryCsrfToken && method !== 'GET' && method !== 'HEAD') {
-    headers.set('X-CSRF-Token', inMemoryCsrfToken);
-  }
-  return fetch(input, {
-    ...init,
-    credentials: 'same-origin',
-    headers,
-  });
-}
-
-async function parseErrorMessage(res: Response, fallback: string): Promise<string> {
-  try {
-    const data = (await res.json()) as { error?: string };
-    if (data?.error) return data.error;
-  } catch {
-    // ignore JSON parse failure
-  }
-  return `${fallback} (${res.status})`;
-}
-
-// =========================================================================
-// AUTHENTICATION & SESSION
-// =========================================================================
-
 export interface AuthSessionResult {
   user: UserProfile | null;
-  csrfToken: string | null;
   quota?: GlobalQuotaInfo;
 }
 
-export async function fetchCurrentSession(): Promise<AuthSessionResult> {
-  const res = await apiFetch('/api/auth/me', { method: 'GET' });
-  if (!res.ok) {
-    setCsrfToken(null);
-    return { user: null, csrfToken: null };
-  }
-  const data = (await res.json()) as AuthSessionResult;
-  setCsrfToken(data.csrfToken || null);
-  return data;
+export interface VaultStatePayload {
+  profile: UserProfile;
+  folders: FolderRecord[];
+  files: FileRecord[];
+  shares: ShareLinkRecord[];
+  quota: GlobalQuotaInfo;
 }
 
-export async function registerAccount(params: {
-  email: string;
-  password: string;
-  displayName?: string;
-}): Promise<{ user: UserProfile; csrfToken: string; quota?: GlobalQuotaInfo }> {
-  const res = await apiFetch('/api/auth/register', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Registration failed'));
+export function toIsoString(value: unknown, fallback = new Date().toISOString()): string {
+  if (!value) return fallback;
+  if (value instanceof Timestamp) return value.toDate().toISOString();
+  if (typeof (value as { toDate?: () => Date }).toDate === 'function') {
+    return (value as { toDate: () => Date }).toDate().toISOString();
   }
-  const data = (await res.json()) as { user: UserProfile; csrfToken: string; quota?: GlobalQuotaInfo };
-  setCsrfToken(data.csrfToken);
-  return data;
+  if (typeof value === 'string') return value;
+  return fallback;
 }
 
-export async function loginAccount(params: {
-  email: string;
-  password: string;
-}): Promise<{ user: UserProfile; csrfToken: string; quota?: GlobalQuotaInfo }> {
-  const res = await apiFetch('/api/auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Sign in failed'));
+function normalizeUsername(raw: string, uid: string): string {
+  const cleaned = String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 26);
+  const suffix = uid.slice(0, 6).toLowerCase().replace(/[^a-z0-9]/g, 'u');
+  return `${cleaned || 'creator'}_${suffix}`.slice(0, 40);
+}
+
+function sanitizeDisplayName(raw: string): string {
+  const cleaned = String(raw || '').replace(/[\r\n\0]+/g, ' ').trim();
+  return (cleaned || 'Vault User').slice(0, 100);
+}
+
+function randomHex(byteLength = 16): string {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function hashPublicationPassword(salt: string, password: string): Promise<string> {
+  const data = new TextEncoder().encode(`${salt}:${password}`);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function mapUserDoc(uid: string, data: Record<string, unknown>): UserProfile {
+  return {
+    uid,
+    email: String(data.email || ''),
+    displayName: String(data.displayName || 'Vault User'),
+    username: String(data.username || normalizeUsername('user', uid)),
+    bio: String(data.bio || ''),
+    publicProfileEnabled: Boolean(data.publicProfileEnabled ?? true),
+    photoURL: String(data.photoURL || ''),
+    theme: (data.theme as ThemeMode) || 'system',
+    language: (data.language as LanguageCode) || 'en',
+    storageQuotaBytes: Number(data.storageQuotaBytes || DEFAULT_FREE_QUOTA_BYTES),
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
+export function mapFolderDoc(id: string, data: Record<string, unknown>): FolderRecord {
+  return {
+    id,
+    ownerId: String(data.ownerId || ''),
+    name: String(data.name || 'Untitled Folder'),
+    parentId: String(data.parentId || 'root'),
+    color: String(data.color || '#2563EB'),
+    isShared: Boolean(data.isShared),
+    shareToken: String(data.shareToken || ''),
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
+export function mapFileDoc(id: string, data: Record<string, unknown>): FileRecord {
+  return {
+    id,
+    ownerId: String(data.ownerId || ''),
+    folderId: String(data.folderId || 'root'),
+    name: String(data.name || 'file'),
+    extension: String(data.extension || ''),
+    mimeType: String(data.mimeType || 'application/octet-stream'),
+    category: (data.category as FileCategory) || 'other',
+    size: Number(data.size || 0),
+    storageKey: String(data.storageKey || id),
+    isFavorite: Boolean(data.isFavorite),
+    isShared: Boolean(data.isShared),
+    shareToken: String(data.shareToken || ''),
+    description: String(data.description || ''),
+    publicationStatus: (data.publicationStatus as PublicationStatus) || 'private',
+    passwordProtected: Boolean(data.passwordProtected),
+    allowDownload: Boolean(data.allowDownload ?? true),
+    publishedAt: String(data.publishedAt || ''),
+    lastAccessedAt: toIsoString(data.lastAccessedAt, toIsoString(data.createdAt)),
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
+function mapShareDoc(shareToken: string, data: Record<string, unknown>): ShareLinkRecord {
+  return {
+    shareToken,
+    ownerId: String(data.ownerId || ''),
+    resourceType: (data.resourceType as 'file' | 'folder' | 'collection') || 'file',
+    resourceId: String(data.resourceId || ''),
+    resourceIds: Array.isArray(data.resourceIds) ? data.resourceIds.map(String) : [],
+    title: String(data.title || 'Shared Collection'),
+    permission: data.permission === 'view' ? 'view' : 'download',
+    enabled: Boolean(data.enabled),
+    expiresAt: String(data.expiresAt || ''),
+    createdAt: toIsoString(data.createdAt),
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
+// =========================================================================
+// AUTHENTICATION & SESSION (FIREBASE AUTH + PERSISTENCE)
+// =========================================================================
+
+export async function ensureUserProfile(firebaseUser: User): Promise<UserProfile> {
+  const userRef = doc(db, 'users', firebaseUser.uid);
+  const publicRef = doc(db, 'publicProfiles', firebaseUser.uid);
+
+  let snap;
+  try {
+    snap = await getDoc(userRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `users/${firebaseUser.uid}`);
   }
-  const data = (await res.json()) as { user: UserProfile; csrfToken: string; quota?: GlobalQuotaInfo };
-  setCsrfToken(data.csrfToken);
-  return data;
+
+  if (snap.exists()) {
+    return mapUserDoc(firebaseUser.uid, snap.data() as Record<string, unknown>);
+  }
+
+  const displayName = sanitizeDisplayName(
+    firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Vault User'
+  );
+  const username = normalizeUsername(displayName, firebaseUser.uid);
+  const photoURL = (firebaseUser.photoURL || '').slice(0, 1024);
+  const email = (firebaseUser.email || '').slice(0, 254);
+
+  const userPayload = {
+    uid: firebaseUser.uid,
+    email,
+    displayName,
+    username,
+    bio: '',
+    publicProfileEnabled: true,
+    photoURL,
+    theme: 'system',
+    language: 'en',
+    storageQuotaBytes: DEFAULT_FREE_QUOTA_BYTES,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  const publicPayload = {
+    uid: firebaseUser.uid,
+    username,
+    displayName,
+    photoURL,
+    bio: '',
+    discoverable: true,
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(userRef, userPayload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${firebaseUser.uid}`);
+  }
+
+  try {
+    await setDoc(publicRef, publicPayload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `publicProfiles/${firebaseUser.uid}`);
+  }
+
+  const nowIso = new Date().toISOString();
+  return {
+    uid: firebaseUser.uid,
+    email,
+    displayName,
+    username,
+    bio: '',
+    publicProfileEnabled: true,
+    photoURL,
+    theme: 'system',
+    language: 'en',
+    storageQuotaBytes: DEFAULT_FREE_QUOTA_BYTES,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export async function signInWithGoogleFirebase(): Promise<{ user: UserProfile; quota?: GlobalQuotaInfo }> {
+  try {
+    const credential = await signInWithPopup(auth, googleProvider);
+    if (!credential.user.emailVerified) {
+      throw new Error('A verified Google email address is required to access StrataVault.');
+    }
+    const profile = await ensureUserProfile(credential.user);
+    return {
+      user: profile,
+      quota: {
+        usedBytes: 0,
+        reservedBytes: 0,
+        remainingBytes: profile.storageQuotaBytes,
+        limitBytes: profile.storageQuotaBytes,
+      },
+    };
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(
+        `Domain "${window.location.hostname}" is not authorized yet in Firebase Authentication. Add "${window.location.hostname}" in Firebase Console -> Authentication -> Settings -> Authorized domains.`
+      );
+    }
+    if (code === 'auth/popup-blocked') {
+      throw new Error('Sign-in popup was blocked by your browser. Please allow popups for this site and tap Continue with Google again.');
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Google sign-in was cancelled.');
+    }
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error(
+        'Google Sign-In provider is not enabled yet in Firebase Console -> Authentication -> Sign-in method.'
+      );
+    }
+    throw err instanceof Error ? err : new Error('Failed to sign in with Google.');
+  }
 }
 
 export async function logoutAccount(): Promise<void> {
-  await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
-  setCsrfToken(null);
-}
-
-export async function getGoogleAuthUrl(): Promise<{ url: string; callbackUrl: string }> {
-  const originParam = encodeURIComponent(window.location.origin);
-  const res = await apiFetch(`/api/auth/google/url?origin=${originParam}`, { method: 'GET' });
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Google Sign-In is unavailable'));
-  }
-  return (await res.json()) as { url: string; callbackUrl: string };
-}
-
-export async function claimGoogleAuth(
-  claimToken: string
-): Promise<{ user: UserProfile; csrfToken: string; quota?: GlobalQuotaInfo }> {
-  const res = await apiFetch('/api/auth/google/claim', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ claimToken }),
-  });
-  if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, 'Failed to complete Google sign-in'));
-  }
-  const data = (await res.json()) as { user: UserProfile; csrfToken: string; quota?: GlobalQuotaInfo };
-  setCsrfToken(data.csrfToken);
-  return data;
+  await signOut(auth);
 }
 
 export async function updateUserProfileInfo(
-  _uid: string,
+  uid: string,
   displayName: string,
   photoURL: string
 ): Promise<UserProfile> {
-  const res = await apiFetch('/api/auth/profile', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      displayName: sanitizeInputName(displayName, 100),
-      photoURL: photoURL.slice(0, 1024),
-    }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to update profile'));
-  const data = (await res.json()) as { user: UserProfile };
-  return data.user;
+  const cleanName = sanitizeInputName(displayName, 100);
+  const cleanPhoto = photoURL.slice(0, 1024);
+  const userRef = doc(db, 'users', uid);
+
+  try {
+    await updateDoc(userRef, {
+      displayName: cleanName,
+      photoURL: cleanPhoto,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+  }
+
+  try {
+    const pubRef = doc(db, 'publicProfiles', uid);
+    const pubSnap = await getDoc(pubRef);
+    if (pubSnap.exists()) {
+      await updateDoc(pubRef, {
+        displayName: cleanName,
+        photoURL: cleanPhoto,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `publicProfiles/${uid}`);
+  }
+
+  const updated = await getDoc(userRef);
+  return mapUserDoc(uid, (updated.data() || {}) as Record<string, unknown>);
 }
 
 export async function updateUserPublicProfileSettings(params: {
@@ -166,84 +324,197 @@ export async function updateUserPublicProfileSettings(params: {
   photoURL: string;
   publicProfileEnabled: boolean;
 }): Promise<{ username: string; displayName: string; bio: string; discoverable: boolean }> {
-  const res = await apiFetch('/api/profiles/public', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      username: params.username,
-      displayName: sanitizeInputName(params.displayName, 100),
-      photoURL: params.photoURL,
-      bio: params.bio,
+  const cleanName = sanitizeInputName(params.displayName, 100);
+  const cleanUsername =
+    params.username
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '')
+      .slice(0, 40) || normalizeUsername(cleanName, params.uid);
+  const cleanBio = params.bio.slice(0, 500);
+  const cleanPhoto = params.photoURL.slice(0, 1024);
+
+  try {
+    await updateDoc(doc(db, 'users', params.uid), {
+      displayName: cleanName,
+      username: cleanUsername,
+      bio: cleanBio,
+      photoURL: cleanPhoto,
+      publicProfileEnabled: params.publicProfileEnabled,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${params.uid}`);
+  }
+
+  try {
+    await setDoc(doc(db, 'publicProfiles', params.uid), {
+      uid: params.uid,
+      username: cleanUsername,
+      displayName: cleanName,
+      photoURL: cleanPhoto,
+      bio: cleanBio,
       discoverable: params.publicProfileEnabled,
-    }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to update public profile'));
-  const data = (await res.json()) as {
-    profile: { username: string; displayName: string; bio?: string; discoverable: boolean };
-  };
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `publicProfiles/${params.uid}`);
+  }
+
   return {
-    username: data.profile.username,
-    displayName: data.profile.displayName,
-    bio: data.profile.bio || '',
-    discoverable: data.profile.discoverable,
+    username: cleanUsername,
+    displayName: cleanName,
+    bio: cleanBio,
+    discoverable: params.publicProfileEnabled,
   };
 }
 
 export async function updateUserPreferences(
-  _uid: string,
+  uid: string,
   theme: ThemeMode,
   language: LanguageCode
 ): Promise<void> {
-  const res = await apiFetch('/api/auth/preferences', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ theme, language }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to save preferences'));
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      theme,
+      language,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+async function deleteFileChunksAndSecrets(fileId: string): Promise<void> {
+  try {
+    const chunksSnap = await getDocs(collection(db, 'files', fileId, 'chunks'));
+    const batch = writeBatch(db);
+    chunksSnap.forEach((d) => batch.delete(d.ref));
+    batch.delete(doc(db, 'publicationSecrets', fileId));
+    batch.delete(doc(db, 'files', fileId));
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `files/${fileId}`);
+  }
 }
 
 export async function deleteAccountDataAndVault(): Promise<void> {
-  const res = await apiFetch('/api/auth/account', { method: 'DELETE' });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to delete account'));
-  setCsrfToken(null);
+  const current = auth.currentUser;
+  if (!current) throw new Error('Not authenticated.');
+  const uid = current.uid;
+
+  const [filesSnap, foldersSnap, sharesSnap] = await Promise.all([
+    getDocs(query(collection(db, 'files'), where('ownerId', '==', uid))),
+    getDocs(query(collection(db, 'folders'), where('ownerId', '==', uid))),
+    getDocs(query(collection(db, 'shares'), where('ownerId', '==', uid))),
+  ]);
+
+  for (const f of filesSnap.docs) {
+    await deleteFileChunksAndSecrets(f.id);
+  }
+  const batch = writeBatch(db);
+  foldersSnap.forEach((d) => batch.delete(d.ref));
+  sharesSnap.forEach((d) => batch.delete(d.ref));
+  batch.delete(doc(db, 'publicProfiles', uid));
+  batch.delete(doc(db, 'users', uid));
+  await batch.commit();
+
+  await signOut(auth);
 }
 
 // =========================================================================
 // VAULT STATE, FOLDERS, FILES & SHARES
 // =========================================================================
 
-export interface VaultStatePayload {
-  profile: UserProfile;
-  folders: FolderRecord[];
-  files: FileRecord[];
-  shares: ShareLinkRecord[];
-  quota: GlobalQuotaInfo;
-}
-
 export async function fetchVaultState(): Promise<VaultStatePayload> {
-  const res = await apiFetch('/api/vault/state', { method: 'GET' });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to load vault state'));
-  return (await res.json()) as VaultStatePayload;
+  const current = auth.currentUser;
+  if (!current) {
+    throw new Error('Authentication required.');
+  }
+  const uid = current.uid;
+  const profile = await ensureUserProfile(current);
+
+  let foldersSnap;
+  let filesSnap;
+  let sharesSnap;
+
+  try {
+    [foldersSnap, filesSnap, sharesSnap] = await Promise.all([
+      getDocs(query(collection(db, 'folders'), where('ownerId', '==', uid))),
+      getDocs(query(collection(db, 'files'), where('ownerId', '==', uid))),
+      getDocs(query(collection(db, 'shares'), where('ownerId', '==', uid))),
+    ]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `vault/${uid}`);
+  }
+
+  const folders = foldersSnap.docs
+    .map((d) => mapFolderDoc(d.id, d.data() as Record<string, unknown>))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const files = filesSnap.docs
+    .map((d) => mapFileDoc(d.id, d.data() as Record<string, unknown>))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const shares = sharesSnap.docs
+    .map((d) => mapShareDoc(d.id, d.data() as Record<string, unknown>))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  const usedBytes = files.reduce((acc, f) => acc + f.size, 0);
+  const limitBytes = profile.storageQuotaBytes || DEFAULT_FREE_QUOTA_BYTES;
+
+  return {
+    profile,
+    folders,
+    files,
+    shares,
+    quota: {
+      usedBytes,
+      reservedBytes: 0,
+      remainingBytes: Math.max(0, limitBytes - usedBytes),
+      limitBytes,
+    },
+  };
 }
 
 export async function createFolderRecord(
-  _ownerId: string,
+  ownerId: string,
   name: string,
   parentId = 'root',
   color = '#2563EB'
 ): Promise<FolderRecord> {
-  const res = await apiFetch('/api/folders', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      name: sanitizeInputName(name, 200),
-      parentId: parentId || 'root',
-      color: color.slice(0, 32),
-    }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to create folder'));
-  const data = (await res.json()) as { folder: FolderRecord };
-  return data.folder;
+  const folderId = generateId('fld');
+  const cleanName = sanitizeInputName(name, 200);
+  const cleanColor = color.slice(0, 32);
+  const cleanParent = parentId || 'root';
+
+  try {
+    await setDoc(doc(db, 'folders', folderId), {
+      id: folderId,
+      ownerId,
+      name: cleanName,
+      parentId: cleanParent,
+      color: cleanColor,
+      isShared: false,
+      shareToken: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `folders/${folderId}`);
+  }
+
+  const nowIso = new Date().toISOString();
+  return {
+    id: folderId,
+    ownerId,
+    name: cleanName,
+    parentId: cleanParent,
+    color: cleanColor,
+    isShared: false,
+    shareToken: '',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
 }
 
 export async function renameFolderRecord(
@@ -252,96 +523,218 @@ export async function renameFolderRecord(
   color?: string,
   existingColor = '#2563EB'
 ): Promise<void> {
-  const res = await apiFetch(`/api/folders/${encodeURIComponent(folderId)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  try {
+    await updateDoc(doc(db, 'folders', folderId), {
       name: sanitizeInputName(name, 200),
       color: (color || existingColor).slice(0, 32),
-    }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to rename folder'));
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `folders/${folderId}`);
+  }
 }
 
 export async function moveFolderRecord(folderId: string, targetParentId: string): Promise<void> {
-  const res = await apiFetch(`/api/folders/${encodeURIComponent(folderId)}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ parentId: targetParentId }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to move folder'));
+  try {
+    await updateDoc(doc(db, 'folders', folderId), {
+      parentId: targetParentId || 'root',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `folders/${folderId}`);
+  }
 }
 
 export async function copyFolderCascade(
-  _ownerId: string,
+  ownerId: string,
   sourceFolder: FolderRecord,
   targetParentId: string
 ): Promise<void> {
-  const res = await apiFetch(`/api/folders/${encodeURIComponent(sourceFolder.id)}/copy`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ targetParentId }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to copy folder'));
+  const [foldersSnap, filesSnap] = await Promise.all([
+    getDocs(query(collection(db, 'folders'), where('ownerId', '==', ownerId))),
+    getDocs(query(collection(db, 'files'), where('ownerId', '==', ownerId))),
+  ]);
+
+  const allFolders = foldersSnap.docs.map((d) => mapFolderDoc(d.id, d.data() as Record<string, unknown>));
+  const allFiles = filesSnap.docs.map((d) => mapFileDoc(d.id, d.data() as Record<string, unknown>));
+
+  const copyTree = async (src: FolderRecord, destParent: string, isTop: boolean): Promise<void> => {
+    const newName = isTop ? `${src.name} (Copy)` : src.name;
+    const created = await createFolderRecord(ownerId, newName, destParent, src.color);
+    const childFiles = allFiles.filter((f) => f.folderId === src.id);
+    if (childFiles.length > 0) {
+      await copyFilesBatch(ownerId, childFiles, created.id);
+    }
+    const childFolders = allFolders.filter((f) => f.parentId === src.id);
+    for (const child of childFolders) {
+      await copyTree(child, created.id, false);
+    }
+  };
+
+  await copyTree(sourceFolder, targetParentId || 'root', true);
 }
 
 export async function deleteFolderCascade(folder: FolderRecord): Promise<void> {
-  const res = await apiFetch(`/api/folders/${encodeURIComponent(folder.id)}`, {
-    method: 'DELETE',
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to delete folder'));
+  const uid = auth.currentUser?.uid || folder.ownerId;
+  const [foldersSnap, filesSnap] = await Promise.all([
+    getDocs(query(collection(db, 'folders'), where('ownerId', '==', uid))),
+    getDocs(query(collection(db, 'files'), where('ownerId', '==', uid))),
+  ]);
+
+  const allFolders = foldersSnap.docs.map((d) => mapFolderDoc(d.id, d.data() as Record<string, unknown>));
+  const allFiles = filesSnap.docs.map((d) => mapFileDoc(d.id, d.data() as Record<string, unknown>));
+
+  const folderIds = new Set<string>([folder.id]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const fld of allFolders) {
+      if (folderIds.has(fld.parentId) && !folderIds.has(fld.id)) {
+        folderIds.add(fld.id);
+        changed = true;
+      }
+    }
+  }
+
+  for (const file of allFiles) {
+    if (folderIds.has(file.folderId)) {
+      await deleteFileChunksAndSecrets(file.id);
+      if (file.shareToken) {
+        await deleteDoc(doc(db, 'shares', file.shareToken)).catch(() => undefined);
+      }
+    }
+  }
+
+  const batch = writeBatch(db);
+  for (const fid of folderIds) {
+    batch.delete(doc(db, 'folders', fid));
+  }
+  if (folder.shareToken) {
+    batch.delete(doc(db, 'shares', folder.shareToken));
+  }
+  await batch.commit();
 }
 
 export async function renameFileRecord(file: FileRecord, newName: string): Promise<void> {
-  const res = await apiFetch(`/api/files/${encodeURIComponent(file.storageKey)}/meta`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fileName: sanitizeInputName(newName, 255) }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to rename file'));
+  const cleanName = sanitizeInputName(newName, 255);
+  const ext = getExtension(cleanName);
+  const category = classifyCategory(cleanName, file.mimeType);
+
+  try {
+    await updateDoc(doc(db, 'files', file.id), {
+      name: cleanName,
+      extension: ext,
+      category,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `files/${file.id}`);
+  }
 }
 
 export async function moveFilesBatch(fileIds: string[], targetFolderId: string): Promise<void> {
-  const res = await apiFetch('/api/files/bulk-move', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fileIds, targetFolderId }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to move files'));
+  const batch = writeBatch(db);
+  for (const fileId of fileIds) {
+    batch.update(doc(db, 'files', fileId), {
+      folderId: targetFolderId || 'root',
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'files/bulk-move');
+  }
 }
 
 export async function copyFilesBatch(
-  _ownerId: string,
+  ownerId: string,
   files: FileRecord[],
   targetFolderId: string
 ): Promise<void> {
-  const res = await apiFetch('/api/files/bulk-copy', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fileIds: files.map((f) => f.id), targetFolderId }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to copy files'));
+  for (const src of files) {
+    const newId = generateId('fil');
+    const srcSnap = await getDoc(doc(db, 'files', src.id));
+    const srcData = srcSnap.exists() ? (srcSnap.data() as Record<string, unknown>) : null;
+    const chunkCount = Number(srcData?.chunkCount || 1);
+
+    try {
+      await setDoc(doc(db, 'files', newId), {
+        id: newId,
+        ownerId,
+        folderId: targetFolderId || 'root',
+        name: `${src.name.replace(/(\.[^.]+)?$/, '')} (Copy)${src.extension ? `.${src.extension}` : ''}`.slice(0, 255),
+        extension: src.extension,
+        mimeType: src.mimeType,
+        category: src.category,
+        size: src.size,
+        storageKey: newId,
+        chunkCount,
+        isFavorite: false,
+        isShared: false,
+        shareToken: '',
+        description: '',
+        publicationStatus: 'private',
+        passwordProtected: false,
+        allowDownload: true,
+        publishedAt: '',
+        viewCount: 0,
+        downloadCount: 0,
+        publisherDisplayName: String(srcData?.publisherDisplayName || ''),
+        publisherUsername: String(srcData?.publisherUsername || ''),
+        publisherPhotoURL: String(srcData?.publisherPhotoURL || ''),
+        lastAccessedAt: new Date().toISOString(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const chunksSnap = await getDocs(collection(db, 'files', src.id, 'chunks'));
+      for (const chunkDoc of chunksSnap.docs) {
+        const cData = chunkDoc.data();
+        await setDoc(doc(db, 'files', newId, 'chunks', chunkDoc.id), {
+          ownerId,
+          index: cData.index,
+          data: cData.data,
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `files/${newId}`);
+    }
+  }
 }
 
 export async function toggleFavoriteFilesBatch(files: FileRecord[], isFavorite: boolean): Promise<void> {
-  const res = await apiFetch('/api/files/bulk-favorite', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fileIds: files.map((f) => f.id), isFavorite }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to update favorites'));
+  const batch = writeBatch(db);
+  for (const file of files) {
+    batch.update(doc(db, 'files', file.id), {
+      isFavorite,
+      updatedAt: serverTimestamp(),
+    });
+  }
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'files/bulk-favorite');
+  }
 }
 
 export async function touchFileLastAccessed(fileId: string): Promise<void> {
-  await apiFetch(`/api/files/${encodeURIComponent(fileId)}/touch`, { method: 'POST' }).catch(() => undefined);
+  try {
+    await updateDoc(doc(db, 'files', fileId), {
+      lastAccessedAt: new Date().toISOString(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-critical background update
+  }
 }
 
 export async function deleteFilesBatch(files: FileRecord[]): Promise<void> {
   for (const file of files) {
-    const res = await apiFetch(`/api/files/${encodeURIComponent(file.storageKey)}`, {
-      method: 'DELETE',
-    });
-    if (!res.ok) throw new Error(await parseErrorMessage(res, `Failed to delete ${file.name}`));
+    await deleteFileChunksAndSecrets(file.id);
+    if (file.shareToken) {
+      await deleteDoc(doc(db, 'shares', file.shareToken)).catch(() => undefined);
+    }
   }
 }
 
@@ -357,25 +750,65 @@ export async function updateFilePublicationSettings(params: {
   publisherDisplayName?: string;
   publisherPhotoURL?: string;
 }): Promise<void> {
-  const res = await apiFetch('/api/publications/sync', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      fileId: params.file.id,
-      storageKey: params.file.storageKey,
-      name: params.name ? sanitizeInputName(params.name, 255) : params.file.name,
-      extension: params.file.extension,
-      mimeType: params.file.mimeType,
+  const uid = auth.currentUser?.uid || params.file.ownerId;
+  const cleanName = params.name ? sanitizeInputName(params.name, 255) : params.file.name;
+  const ext = getExtension(cleanName);
+  const nowIso = new Date().toISOString();
+
+  let nextPasswordProtected = Boolean(params.file.passwordProtected);
+  if (params.passwordAction === 'set' && params.password) {
+    const salt = randomHex(16);
+    const hash = await hashPublicationPassword(salt, params.password);
+    try {
+      await setDoc(doc(db, 'publicationSecrets', params.file.id), {
+        fileId: params.file.id,
+        ownerId: uid,
+        salt,
+        hash,
+        updatedAt: serverTimestamp(),
+      });
+      nextPasswordProtected = true;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `publicationSecrets/${params.file.id}`);
+    }
+  } else if (params.passwordAction === 'remove') {
+    await deleteDoc(doc(db, 'publicationSecrets', params.file.id)).catch(() => undefined);
+    nextPasswordProtected = false;
+  }
+
+  let publisherUsername = '';
+  try {
+    const uSnap = await getDoc(doc(db, 'users', uid));
+    if (uSnap.exists()) {
+      publisherUsername = String(uSnap.data().username || '');
+    }
+  } catch {
+    // ignore
+  }
+
+  const publishedAt =
+    params.publicationStatus === 'private'
+      ? ''
+      : params.file.publishedAt || nowIso;
+
+  try {
+    await updateDoc(doc(db, 'files', params.file.id), {
+      name: cleanName,
+      extension: ext,
       category: params.category,
-      size: params.file.size,
       description: params.description.slice(0, 2000),
       publicationStatus: params.publicationStatus,
       allowDownload: params.allowDownload,
-      passwordAction: params.passwordAction,
-      password: params.password,
-    }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to save publication settings'));
+      passwordProtected: nextPasswordProtected,
+      publishedAt,
+      publisherDisplayName: (params.publisherDisplayName || 'Creator').slice(0, 100),
+      publisherUsername: publisherUsername.slice(0, 40),
+      publisherPhotoURL: (params.publisherPhotoURL || '').slice(0, 1024),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `files/${params.file.id}`);
+  }
 }
 
 export async function bulkUpdateFilePublicationStatus(params: {
@@ -387,17 +820,29 @@ export async function bulkUpdateFilePublicationStatus(params: {
   publisherPhotoURL?: string;
 }): Promise<void> {
   if (params.files.length === 0) return;
-  const res = await apiFetch('/api/publications/bulk-status', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      items: params.files.map((f) => ({ fileId: f.id, storageKey: f.storageKey })),
+  const nowIso = new Date().toISOString();
+  const batch = writeBatch(db);
+
+  for (const file of params.files) {
+    if (params.passwordAction === 'remove') {
+      batch.delete(doc(db, 'publicationSecrets', file.id));
+    }
+    batch.update(doc(db, 'files', file.id), {
       publicationStatus: params.publicationStatus,
-      allowDownload: params.allowDownload,
-      passwordAction: params.passwordAction,
-    }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to update publication statuses'));
+      allowDownload: params.allowDownload ?? file.allowDownload ?? true,
+      passwordProtected: params.passwordAction === 'remove' ? false : Boolean(file.passwordProtected),
+      publishedAt: params.publicationStatus === 'private' ? '' : file.publishedAt || nowIso,
+      publisherDisplayName: (params.publisherDisplayName || 'Creator').slice(0, 100),
+      publisherPhotoURL: (params.publisherPhotoURL || '').slice(0, 1024),
+      updatedAt: serverTimestamp(),
+    });
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, 'files/bulk-publication');
+  }
 }
 
 export async function createOrUpdateShareLink(params: {
@@ -411,36 +856,96 @@ export async function createOrUpdateShareLink(params: {
   expiresAt: string;
   files: FileRecord[];
 }): Promise<string> {
-  const res = await apiFetch('/api/shares', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      shareToken: params.existingToken,
-      resourceType: params.resourceType,
-      resourceId: params.resourceId,
-      title: sanitizeInputName(params.title, 255),
-      permission: params.permission,
-      enabled: params.enabled,
-      expiresAt: params.expiresAt,
-      items: params.files.map((f) => ({
-        fileId: f.id,
-        storageKey: f.storageKey,
-        name: f.name,
-        mimeType: f.mimeType,
-        size: f.size,
-        extension: f.extension,
-        category: f.category,
-      })),
-    }),
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to save share link'));
-  const data = (await res.json()) as { shareToken: string };
-  return data.shareToken;
+  const shareToken = params.existingToken || generateId('shr');
+  const boundedFiles = params.files.slice(0, 50);
+  const resourceIds = boundedFiles.map((f) => f.id);
+  const items = boundedFiles.map((f) => ({
+    fileId: f.id,
+    storageKey: f.storageKey || f.id,
+    name: f.name,
+    mimeType: f.mimeType,
+    size: f.size,
+    extension: f.extension,
+    category: f.category,
+  }));
+
+  const shareRef = doc(db, 'shares', shareToken);
+  const existing = await getDoc(shareRef);
+
+  try {
+    if (existing.exists()) {
+      await updateDoc(shareRef, {
+        resourceType: params.resourceType,
+        resourceId: params.resourceId,
+        resourceIds,
+        items,
+        title: sanitizeInputName(params.title, 255),
+        permission: params.permission,
+        enabled: params.enabled,
+        expiresAt: params.expiresAt || '',
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(shareRef, {
+        shareToken,
+        ownerId: params.ownerId,
+        resourceType: params.resourceType,
+        resourceId: params.resourceId,
+        resourceIds,
+        items,
+        title: sanitizeInputName(params.title, 255),
+        permission: params.permission,
+        enabled: params.enabled,
+        expiresAt: params.expiresAt || '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `shares/${shareToken}`);
+  }
+
+  const batch = writeBatch(db);
+  if (params.resourceType === 'folder') {
+    batch.update(doc(db, 'folders', params.resourceId), {
+      isShared: params.enabled,
+      shareToken: params.enabled ? shareToken : '',
+      updatedAt: serverTimestamp(),
+    });
+  }
+  for (const f of boundedFiles) {
+    batch.update(doc(db, 'files', f.id), {
+      isShared: params.enabled,
+      shareToken: params.enabled ? shareToken : '',
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await batch.commit().catch(() => undefined);
+
+  return shareToken;
 }
 
 export async function revokeAndDeleteShare(share: ShareLinkRecord): Promise<void> {
-  const res = await apiFetch(`/api/shares/${encodeURIComponent(share.shareToken)}`, {
-    method: 'DELETE',
-  });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, 'Failed to revoke share link'));
+  try {
+    await deleteDoc(doc(db, 'shares', share.shareToken));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `shares/${share.shareToken}`);
+  }
+
+  const batch = writeBatch(db);
+  if (share.resourceType === 'folder' && share.resourceId) {
+    batch.update(doc(db, 'folders', share.resourceId), {
+      isShared: false,
+      shareToken: '',
+      updatedAt: serverTimestamp(),
+    });
+  }
+  for (const fid of share.resourceIds) {
+    batch.update(doc(db, 'files', fid), {
+      isShared: false,
+      shareToken: '',
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await batch.commit().catch(() => undefined);
 }

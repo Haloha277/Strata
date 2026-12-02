@@ -57,19 +57,13 @@ export function FileThumbnail({
       return;
     }
 
-    if (publicShareToken && file.storageKey) {
-      setThumbUrl(
-        `/api/public/share/${encodeURIComponent(publicShareToken)}/file/${encodeURIComponent(file.storageKey)}`
-      );
-      return;
-    }
-
-    if (!file.storageKey) {
+    const streamKey = file.storageKey;
+    if (!streamKey) {
       setThumbUrl(null);
       return;
     }
 
-    void getSignedStreamUrl(file.storageKey, file.name, file.mimeType, false)
+    void getSignedStreamUrl(streamKey, file.name, file.mimeType, false)
       .then((url) => {
         if (!cancelled) setThumbUrl(url);
       })

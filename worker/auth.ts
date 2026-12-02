@@ -90,6 +90,8 @@ export function verifyRequestOrigin(request: Request): boolean {
     if (originUrl.origin === reqUrl.origin) return true;
     const hostHeader = request.headers.get('host');
     if (hostHeader && originUrl.host === hostHeader) return true;
+    const forwardedHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+    if (forwardedHost && originUrl.host === forwardedHost) return true;
     return false;
   } catch {
     return false;
@@ -448,14 +450,34 @@ export async function handleDeleteAccount(request: Request, env: WorkerEnv): Pro
 // GOOGLE OAUTH 2.0 ("CONTINUE WITH GOOGLE")
 // =========================================================================
 
+function resolveEffectiveRequestOrigin(request: Request): string {
+  const reqUrl = new URL(request.url);
+  const forwardedHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+  const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+  if (forwardedHost && (forwardedProto === 'http' || forwardedProto === 'https')) {
+    try {
+      return new URL(`${forwardedProto}://${forwardedHost}`).origin;
+    } catch {
+      // fall back to reqUrl.origin
+    }
+  }
+  return reqUrl.origin;
+}
+
 export function resolveGoogleRedirectUri(request: Request, env: WorkerEnv): string {
   const rawAppUrl = env.APP_URL?.trim();
   const reqUrl = new URL(request.url);
+  const effectiveOrigin = resolveEffectiveRequestOrigin(request);
+  const isLocalReq =
+    reqUrl.hostname === 'localhost' ||
+    reqUrl.hostname === '127.0.0.1' ||
+    effectiveOrigin.includes('localhost') ||
+    effectiveOrigin.includes('127.0.0.1');
+
   if (rawAppUrl && rawAppUrl !== 'MY_APP_URL') {
     try {
       const parsed = new URL(rawAppUrl);
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        const isLocalReq = reqUrl.hostname === 'localhost' || reqUrl.hostname === '127.0.0.1';
         if (!isLocalReq || parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
           return `${parsed.origin}/api/auth/google/callback`;
         }
@@ -464,7 +486,7 @@ export function resolveGoogleRedirectUri(request: Request, env: WorkerEnv): stri
       // Fall back to request URL origin
     }
   }
-  return `${reqUrl.origin}/api/auth/google/callback`;
+  return `${effectiveOrigin}/api/auth/google/callback`;
 }
 
 function isAllowedOpenerOrigin(candidate: string | null): string | null {

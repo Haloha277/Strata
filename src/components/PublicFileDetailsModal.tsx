@@ -33,6 +33,8 @@ import {
 } from '../lib/fileUtils';
 import {
   fetchPublicFileDetails,
+  getPublicFileStreamUrl,
+  recordPublicFileDownload,
   recordPublicFileView,
   triggerDownloadUrl,
   unlockProtectedPublicFile,
@@ -197,31 +199,20 @@ export function PublicFileDetailsView({
     onOpenPreview(
       fileRecord,
       async (_target, download) => {
-        const base = details.streamUrl || `/api/public/files/${encodeURIComponent(fileId)}/stream`;
-        const sep = base.includes('?') ? '&' : '?';
-        const tokenParam = unlockToken ? `${sep}unlock=${encodeURIComponent(unlockToken)}` : '';
-        if (download) {
-          const dlBase = details.downloadUrl || `${base}${sep}download=1`;
-          const dlSep = dlBase.includes('?') ? '&' : '?';
-          return unlockToken && !dlBase.includes('unlock=')
-            ? `${dlBase}${dlSep}unlock=${encodeURIComponent(unlockToken)}`
-            : dlBase;
-        }
-        return unlockToken && !base.includes('unlock=') ? `${base}${tokenParam}` : base;
+        if (download && details.downloadUrl) return details.downloadUrl;
+        if (details.streamUrl) return details.streamUrl;
+        return getPublicFileStreamUrl(fileId, details.file.mimeType);
       },
       details.file.allowDownload
     );
   };
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     if (!details || !details.file.allowDownload) return;
     if (details.requiresPassword && !details.unlocked) return;
-    const url =
-      details.downloadUrl ||
-      `/api/public/files/${encodeURIComponent(fileId)}/stream?download=1${
-        unlockToken ? `&unlock=${encodeURIComponent(unlockToken)}` : ''
-      }`;
+    const url = details.downloadUrl || (await getPublicFileStreamUrl(fileId, details.file.mimeType));
     triggerDownloadUrl(url, details.file.name);
+    void recordPublicFileDownload(fileId);
     setDetails((prev) =>
       prev
         ? {

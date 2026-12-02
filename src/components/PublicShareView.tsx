@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { AlertCircle, Cloud, Download, Eye, FileArchive, Lock } from 'lucide-react';
 import { formatBytes, formatFullDate } from '../lib/fileUtils';
-import { fetchPublicShare, triggerDownloadUrl } from '../services/storageApi';
+import { downloadSingleFile, downloadZipArchive, fetchPublicShare } from '../services/storageApi';
 import type { FileRecord, PublicSharePayload } from '../types/storage';
 import { FilePreviewModal } from './FilePreviewModal';
 import { FileThumbnail } from './FileThumbnail';
@@ -54,17 +54,15 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
     updatedAt: payload?.updatedAt || '',
   }));
 
-  const handleDownloadFile = (storageKey: string, name: string) => {
-    triggerDownloadUrl(
-      `/api/public/share/${encodeURIComponent(shareToken)}/file/${encodeURIComponent(storageKey)}?download=1`,
-      name
-    );
+  const handleDownloadFile = (storageKey: string, name: string, mimeType = 'application/octet-stream') => {
+    void downloadSingleFile(storageKey, name, mimeType);
   };
 
   const handleDownloadZip = () => {
-    triggerDownloadUrl(
-      `/api/public/share/${encodeURIComponent(shareToken)}/zip`,
-      `${payload?.title || 'Shared-Files'}.zip`
+    if (!payload) return;
+    void downloadZipArchive(
+      payload.items.map((item) => ({ storageKey: item.storageKey || item.fileId, name: item.name })),
+      `${payload.title || 'Shared-Files'}.zip`
     );
   };
 
@@ -132,7 +130,13 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                 ) : payload.items.length === 1 ? (
                   <button
                     type="button"
-                    onClick={() => handleDownloadFile(payload.items[0].storageKey, payload.items[0].name)}
+                    onClick={() =>
+                      handleDownloadFile(
+                        payload.items[0].storageKey,
+                        payload.items[0].name,
+                        payload.items[0].mimeType
+                      )
+                    }
                     className="inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 text-sm font-medium transition-colors shrink-0"
                   >
                     <Download className="h-4 w-4" />
@@ -175,7 +179,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                       {payload.permission === 'download' && (
                         <button
                           type="button"
-                          onClick={() => handleDownloadFile(file.storageKey, file.name)}
+                          onClick={() => handleDownloadFile(file.storageKey, file.name, file.mimeType)}
                           aria-label={`Download ${file.name}`}
                           className="p-2 rounded-lg text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40"
                         >

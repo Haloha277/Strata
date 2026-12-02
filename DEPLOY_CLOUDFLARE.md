@@ -81,9 +81,26 @@ StrataVault runs 100% on the **Cloudflare Free Tier** ($0/month) with **no Fireb
 
 ---
 
-## 4. Legacy Local Vault Inspection / Migration
+## 4. Hosting on Vercel Free Tier (Optional Alternative)
 
-Pre-migration local files (if any existed in `storage_vault/_blobs.json` before migrating to D1/R2) are **not deleted** automatically. You can inspect legacy entries safely with:
+If you host on Vercel (e.g. `https://strata-iota-rouge.vercel.app`), `/api/[...path].ts` and `vercel.json` connect `/api/*` directly to your Cloudflare D1 database (`stratavault-db`) over the Cloudflare D1 REST API:
+
+1. In **Vercel Project → Settings → Environment Variables**, add:
+   - `CLOUDFLARE_ACCOUNT_ID`
+   - `CLOUDFLARE_API_TOKEN` (Cloudflare API token with **D1:Edit** permission)
+   - `CLOUDFLARE_D1_DATABASE_ID` (`c6ca4521-f1e0-42b7-a50e-cb4a75222852`)
+   - `SESSION_SECRET` (random 64-char hex string)
+   - `GOOGLE_CLIENT_ID`
+   - `GOOGLE_CLIENT_SECRET`
+2. In **Google Cloud Console → Credentials → OAuth 2.0 Client ID → Authorized redirect URIs**, add:
+   - `https://strata-iota-rouge.vercel.app/api/auth/google/callback`
+3. Redeploy in Vercel so `/api/[...path].ts` picks up the new environment variables.
+
+---
+
+## 5. Legacy Local Vault Inspection / Migration
+
+Pre-migration local files (if any existed in `storage_vault/_blobs.json` before migrating to D1) are **not deleted** automatically. You can inspect legacy entries safely with:
 
 ```bash
 node scripts/migrate-legacy-vault.mjs

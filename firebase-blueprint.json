@@ -1,0 +1,191 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile and preferences isolated to the owner UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-z0-9_\\-]+$" },
+        "bio": { "type": "string", "maxLength": 500 },
+        "publicProfileEnabled": { "type": "boolean" },
+        "photoURL": { "type": "string", "maxLength": 1024 },
+        "theme": { "type": "string", "enum": ["light", "dark", "system"] },
+        "language": { "type": "string", "enum": ["en", "es", "fr", "de", "ja"] },
+        "storageQuotaBytes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "username", "bio", "publicProfileEnabled", "photoURL", "theme", "language", "storageQuotaBytes", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Publicly discoverable publisher card with zero PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "photoURL": { "type": "string", "maxLength": 1024 },
+        "bio": { "type": "string", "maxLength": 500 },
+        "discoverable": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "displayName", "photoURL", "bio", "discoverable", "updatedAt"]
+    },
+    "Folder": {
+      "title": "Folder",
+      "description": "User-owned folder node supporting nested hierarchies.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "parentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "color": { "type": "string", "maxLength": 32 },
+        "isShared": { "type": "boolean" },
+        "shareToken": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "name", "parentId", "color", "isShared", "shareToken", "createdAt", "updatedAt"]
+    },
+    "VaultFile": {
+      "title": "VaultFile",
+      "description": "Cloud file metadata and publication settings stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "folderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "extension": { "type": "string", "maxLength": 32 },
+        "mimeType": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "enum": ["images", "videos", "documents", "audio", "archives", "software", "code", "other"] },
+        "size": { "type": "number" },
+        "storageKey": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "chunkCount": { "type": "number" },
+        "isFavorite": { "type": "boolean" },
+        "isShared": { "type": "boolean" },
+        "shareToken": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "publicationStatus": { "type": "string", "enum": ["private", "unlisted", "public"] },
+        "passwordProtected": { "type": "boolean" },
+        "allowDownload": { "type": "boolean" },
+        "publishedAt": { "type": "string", "maxLength": 64 },
+        "viewCount": { "type": "number" },
+        "downloadCount": { "type": "number" },
+        "publisherDisplayName": { "type": "string", "maxLength": 100 },
+        "publisherUsername": { "type": "string", "maxLength": 40 },
+        "publisherPhotoURL": { "type": "string", "maxLength": 1024 },
+        "lastAccessedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "ownerId", "folderId", "name", "extension", "mimeType", "category", "size",
+        "storageKey", "chunkCount", "isFavorite", "isShared", "shareToken", "description",
+        "publicationStatus", "passwordProtected", "allowDownload", "publishedAt",
+        "viewCount", "downloadCount", "publisherDisplayName", "publisherUsername",
+        "publisherPhotoURL", "lastAccessedAt", "createdAt", "updatedAt"
+      ]
+    },
+    "FileChunk": {
+      "title": "FileChunk",
+      "description": "Binary file chunk stored under files/{fileId}/chunks/{chunkId}.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "index": { "type": "number" },
+        "data": { "type": "string" }
+      },
+      "required": ["ownerId", "index", "data"]
+    },
+    "PublicationSecret": {
+      "title": "PublicationSecret",
+      "description": "Salted SHA-256 hash verifier for password-protected publications.",
+      "type": "object",
+      "properties": {
+        "fileId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "salt": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "hash": { "type": "string", "minLength": 32, "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fileId", "ownerId", "salt", "hash", "updatedAt"]
+    },
+    "ShareLink": {
+      "title": "ShareLink",
+      "description": "Token-based share record for files, folders, or collections.",
+      "type": "object",
+      "properties": {
+        "shareToken": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "resourceType": { "type": "string", "enum": ["file", "folder", "collection"] },
+        "resourceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "resourceIds": { "type": "array" },
+        "items": { "type": "array" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "permission": { "type": "string", "enum": ["view", "download"] },
+        "enabled": { "type": "boolean" },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "shareToken", "ownerId", "resourceType", "resourceId", "resourceIds",
+        "items", "title", "permission", "enabled", "expiresAt", "createdAt", "updatedAt"
+      ]
+    },
+    "FileReport": {
+      "title": "FileReport",
+      "description": "Abuse/safety report submitted for a published file.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "fileId", "reporterUid", "reason", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles and preferences."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public publisher profiles without PII."
+    },
+    "/folders/{folderId}": {
+      "schema": { "$ref": "#/entities/Folder" },
+      "description": "User-owned folders."
+    },
+    "/files/{fileId}": {
+      "schema": { "$ref": "#/entities/VaultFile" },
+      "description": "File metadata and public discovery fields."
+    },
+    "/files/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/FileChunk" },
+      "description": "Binary chunks belonging to a VaultFile."
+    },
+    "/publicationSecrets/{fileId}": {
+      "schema": { "$ref": "#/entities/PublicationSecret" },
+      "description": "Password hash verifier for protected publications."
+    },
+    "/shares/{shareToken}": {
+      "schema": { "$ref": "#/entities/ShareLink" },
+      "description": "Share link documents accessible by token."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/FileReport" },
+      "description": "Moderation reports submitted by verified users."
+    }
+  }
+}
