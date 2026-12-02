@@ -344,9 +344,11 @@ service cloud.firestore {
         allow update: if false;
         allow delete: if isVerifiedUser() &&
           isValidId(fileId) &&
-          isValidId(chunkId) &&
-          exists(/databases/$(database)/documents/files/$(fileId)) &&
-          get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid;
+          isValidId(chunkId) && (
+            existing().ownerId == request.auth.uid ||
+            (exists(/databases/$(database)/documents/files/$(fileId)) &&
+             get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid)
+          );
       }
     }
 

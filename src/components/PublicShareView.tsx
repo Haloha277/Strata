@@ -61,7 +61,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
   const handleDownloadZip = () => {
     if (!payload) return;
     void downloadZipArchive(
-      payload.items.map((item) => ({ storageKey: item.storageKey || item.fileId, name: item.name })),
+      payload.items.map((item) => ({ storageKey: item.fileId || item.storageKey, name: item.name })),
       `${payload.title || 'Shared-Files'}.zip`
     );
   };
@@ -132,7 +132,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                     type="button"
                     onClick={() =>
                       handleDownloadFile(
-                        payload.items[0].storageKey,
+                        payload.items[0].fileId || payload.items[0].storageKey,
                         payload.items[0].name,
                         payload.items[0].mimeType
                       )
@@ -179,7 +179,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                       {payload.permission === 'download' && (
                         <button
                           type="button"
-                          onClick={() => handleDownloadFile(file.storageKey, file.name, file.mimeType)}
+                          onClick={() => handleDownloadFile(file.id || file.storageKey, file.name, file.mimeType)}
                           aria-label={`Download ${file.name}`}
                           className="p-2 rounded-lg text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40"
                         >

@@ -491,11 +491,11 @@ export default function App() {
       if (action === 'open') {
         openFilePreview(file, files.filter((f) => f.folderId === file.folderId));
       } else if (action === 'download') {
-        await downloadSingleFile(file.storageKey, file.name, file.mimeType);
+        await downloadSingleFile(file.id, file.name, file.mimeType);
         void touchFileLastAccessed(file.id).catch(() => undefined);
       } else if (action === 'zip') {
         await downloadZipArchive(
-          [{ storageKey: file.storageKey, name: file.name }],
+          [{ storageKey: file.id, name: file.name }],
           `${file.name}.zip`
         );
         pushToast('success', 'ZIP archive ready', `${file.name}.zip download started.`);
@@ -709,7 +709,7 @@ export default function App() {
           return;
         }
         await downloadZipArchive(
-          nested.map((f) => ({ storageKey: f.storageKey, name: f.name })),
+          nested.map((f) => ({ storageKey: f.id, name: f.name })),
           `${folder.name}.zip`
         );
         pushToast('success', 'ZIP archive ready', `${folder.name}.zip download started.`);
@@ -788,20 +788,20 @@ export default function App() {
       } else if (action === 'download') {
         if (selectedFiles.length >= 5) {
           await downloadZipArchive(
-            selectedFiles.map((f) => ({ storageKey: f.storageKey, name: f.name })),
+            selectedFiles.map((f) => ({ storageKey: f.id, name: f.name })),
             `StrataVault-${selectedFiles.length}-Files.zip`
           );
           pushToast('success', 'Bulk ZIP download started', `Packaged ${selectedFiles.length} files.`);
         } else {
           for (const f of selectedFiles) {
-            await downloadSingleFile(f.storageKey, f.name, f.mimeType);
+            await downloadSingleFile(f.id, f.name, f.mimeType);
             await new Promise((r) => setTimeout(r, 220));
           }
           pushToast('success', 'Downloads started', `Downloading ${selectedFiles.length} file(s).`);
         }
       } else if (action === 'zip') {
         await downloadZipArchive(
-          selectedFiles.map((f) => ({ storageKey: f.storageKey, name: f.name })),
+          selectedFiles.map((f) => ({ storageKey: f.id, name: f.name })),
           `StrataVault-Archive-${selectedFiles.length}.zip`
         );
         pushToast('success', 'ZIP archive generated', `${selectedFiles.length} files archived.`);

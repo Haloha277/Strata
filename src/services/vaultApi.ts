@@ -385,13 +385,64 @@ export async function updateUserPreferences(
 }
 
 async function deleteFileChunksAndSecrets(fileId: string): Promise<void> {
+  const currentUid = auth.currentUser?.uid || '';
+  let fileData: Record<string, unknown> | null = null;
   try {
-    const chunksSnap = await getDocs(collection(db, 'files', fileId, 'chunks'));
-    const batch = writeBatch(db);
-    chunksSnap.forEach((d) => batch.delete(d.ref));
-    batch.delete(doc(db, 'publicationSecrets', fileId));
-    batch.delete(doc(db, 'files', fileId));
-    await batch.commit();
+    const fileSnap = await getDoc(doc(db, 'files', fileId));
+    if (!fileSnap.exists()) return;
+    fileData = fileSnap.data() as Record<string, unknown>;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `files/${fileId}`);
+  }
+
+  const ownerId = currentUid || String(fileData?.ownerId || '');
+  const declaredChunkCount = Number(fileData?.chunkCount || 0);
+
+  // 1. Delete chunks while parent files/{fileId} still exists
+  if (declaredChunkCount > 0) {
+    try {
+      const chunkBatch = writeBatch(db);
+      for (let i = 0; i < declaredChunkCount; i += 1) {
+        const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
+        chunkBatch.delete(doc(db, 'files', fileId, 'chunks', chunkDocId));
+      }
+      await chunkBatch.commit();
+    } catch {
+      // Fallback to individual chunk deletes if some chunk IDs differ
+      for (let i = 0; i < declaredChunkCount; i += 1) {
+        const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
+        await deleteDoc(doc(db, 'files', fileId, 'chunks', chunkDocId)).catch(() => undefined);
+      }
+    }
+  } else if (ownerId) {
+    try {
+      const chunksSnap = await getDocs(
+        query(collection(db, 'files', fileId, 'chunks'), where('ownerId', '==', ownerId))
+      );
+      if (!chunksSnap.empty) {
+        const chunkBatch = writeBatch(db);
+        chunksSnap.forEach((d) => chunkBatch.delete(d.ref));
+        await chunkBatch.commit();
+      }
+    } catch {
+      // Legacy files with no chunks subcollection do not block file deletion
+    }
+  }
+
+  // 2. Only delete publicationSecrets/{fileId} if it actually exists
+  try {
+    const secretRef = doc(db, 'publicationSecrets', fileId);
+    const secretSnap = await getDoc(secretRef);
+    if (secretSnap.exists()) {
+      await deleteDoc(secretRef);
+    }
+  } catch {
+    // Do not block deleting the file if secret doc is absent
+  }
+
+  // 3. Delete the file metadata document itself
+  try {
+    await deleteDoc(doc(db, 'files', fileId));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `files/${fileId}`);
   }
@@ -861,7 +912,7 @@ export async function createOrUpdateShareLink(params: {
   const resourceIds = boundedFiles.map((f) => f.id);
   const items = boundedFiles.map((f) => ({
     fileId: f.id,
-    storageKey: f.storageKey || f.id,
+    storageKey: f.id,
     name: f.name,
     mimeType: f.mimeType,
     size: f.size,

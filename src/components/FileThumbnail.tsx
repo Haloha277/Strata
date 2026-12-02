@@ -16,6 +16,8 @@ import { getSignedStreamUrl } from '../services/storageApi';
 import type { FileCategory } from '../types/storage';
 
 interface ThumbnailFileInput {
+  id?: string;
+  fileId?: string;
   name: string;
   extension: string;
   mimeType: string;
@@ -57,8 +59,8 @@ export function FileThumbnail({
       return;
     }
 
-    const streamKey = file.storageKey;
-    if (!streamKey) {
+    const streamKey = file.id || file.fileId || file.storageKey;
+    if (!streamKey || streamKey.startsWith('blob_')) {
       setThumbUrl(null);
       return;
     }
@@ -74,7 +76,7 @@ export function FileThumbnail({
     return () => {
       cancelled = true;
     };
-  }, [canShowImageThumb, directThumbUrl, file.storageKey, file.name, file.mimeType, publicShareToken]);
+  }, [canShowImageThumb, directThumbUrl, file.id, file.fileId, file.storageKey, file.name, file.mimeType, publicShareToken]);
 
   const dimClass =
     size === 'sm'

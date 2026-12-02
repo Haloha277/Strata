@@ -135,7 +135,7 @@ export function FilePreviewModal({
       try {
         const url = resolveStreamUrl
           ? await resolveStreamUrl(file, false)
-          : await getSignedStreamUrl(file.storageKey || file.id, file.name, file.mimeType, false);
+          : await getSignedStreamUrl(file.id || file.storageKey, file.name, file.mimeType, false);
 
         if (cancelled) return;
         setStreamUrl(url);
@@ -172,7 +172,13 @@ export function FilePreviewModal({
         }
       } catch (err) {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Unable to preview this file.');
+          const raw = err instanceof Error ? err.message : 'Unable to preview this file.';
+          try {
+            const parsed = JSON.parse(raw) as { error?: string };
+            setError(parsed.error || raw);
+          } catch {
+            setError(raw);
+          }
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -191,7 +197,7 @@ export function FilePreviewModal({
     try {
       const url = resolveStreamUrl
         ? await resolveStreamUrl(file, true)
-        : await getSignedStreamUrl(file.storageKey || file.id, file.name, file.mimeType, true);
+        : await getSignedStreamUrl(file.id || file.storageKey, file.name, file.mimeType, true);
       triggerDownloadUrl(url, file.name);
     } catch {
       // handled gracefully
@@ -308,9 +314,9 @@ export function FilePreviewModal({
           )}
 
           {!loading && error && (
-            <div className="max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 text-center">
+            <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 text-center overflow-hidden">
               <FileIcon className="h-10 w-10 text-slate-400 mx-auto mb-3" />
-              <p className="text-sm text-slate-200">{error}</p>
+              <p className="text-sm text-slate-200 break-words leading-relaxed">{error}</p>
               {allowDownload && (
                 <button
                   type="button"

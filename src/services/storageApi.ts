@@ -47,11 +47,19 @@ const blobUrlCache = new Map<string, string>();
 const unlockedFileSessionTokens = new Map<string, string>();
 
 async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array> {
+  if (!fileId || fileId.startsWith('blob_')) {
+    throw new Error('Preview and download are unavailable because this legacy file has no Firestore cloud chunks. You can delete and re-upload it.');
+  }
+
   let fileSnap;
   try {
     fileSnap = await getDoc(doc(db, 'files', fileId));
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, `files/${fileId}`);
+  }
+
+  if (!fileSnap.exists()) {
+    throw new Error('File no longer exists or is unavailable.');
   }
 
   const fileMeta = fileSnap.exists() ? (fileSnap.data() as Record<string, unknown>) : null;

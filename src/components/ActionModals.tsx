@@ -16,14 +16,18 @@ export function NewFolderModal({
   const [name, setName] = useState('');
   const [color, setColor] = useState(FOLDER_COLORS[0]);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
     setBusy(true);
+    setError(null);
     try {
       await onConfirm(name.trim(), color);
       onClose();
+    } catch (err) {
+      setError(formatModalError(err, 'Failed to create folder.'));
     } finally {
       setBusy(false);
     }
@@ -64,6 +68,11 @@ export function NewFolderModal({
             ))}
           </div>
         </div>
+        {error && (
+          <p className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 break-words">
+            {error}
+          </p>
+        )}
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
@@ -98,6 +107,7 @@ export function RenameModal({
 }) {
   const [name, setName] = useState(initialName);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -106,9 +116,12 @@ export function RenameModal({
       return;
     }
     setBusy(true);
+    setError(null);
     try {
       await onConfirm(name.trim());
       onClose();
+    } catch (err) {
+      setError(formatModalError(err, 'Rename failed.'));
     } finally {
       setBusy(false);
     }
@@ -131,6 +144,11 @@ export function RenameModal({
             className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
         </div>
+        {error && (
+          <p className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 break-words">
+            {error}
+          </p>
+        )}
         <div className="flex justify-end gap-2 pt-2">
           <button
             type="button"
@@ -309,12 +327,16 @@ export function DeleteConfirmModal({
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleConfirm = async () => {
     setBusy(true);
+    setError(null);
     try {
       await onConfirm();
       onClose();
+    } catch (err) {
+      setError(formatModalError(err, 'Failed to delete item.'));
     } finally {
       setBusy(false);
     }
@@ -323,6 +345,11 @@ export function DeleteConfirmModal({
   return (
     <ModalShell title={title} icon={Trash2} destructive onClose={onClose}>
       <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">{description}</p>
+      {error && (
+        <p className="mt-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300 break-words">
+          {error}
+        </p>
+      )}
       <div className="flex justify-end gap-2 pt-5">
         <button
           type="button"
@@ -342,6 +369,16 @@ export function DeleteConfirmModal({
       </div>
     </ModalShell>
   );
+}
+
+function formatModalError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : fallback;
+  try {
+    const parsed = JSON.parse(raw) as { error?: string };
+    return parsed.error || raw;
+  } catch {
+    return raw;
+  }
 }
 
 function ModalShell({
