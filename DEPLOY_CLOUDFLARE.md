@@ -70,6 +70,10 @@ StrataVault runs 100% on the **Cloudflare Free Tier** ($0/month) with **no Fireb
      ```bash
      npx wrangler pages secret put SESSION_SECRET --project-name stratavault
      ```
+   - To enable **Continue with Google** sign-in, also add these server-side secrets (from Google Cloud Console → APIs & Services → Credentials):
+     - **Variable / Secret** `GOOGLE_CLIENT_ID`
+     - **Secret** `GOOGLE_CLIENT_SECRET`
+     - Add Authorized Redirect URI in Google Cloud Console: `https://<your-pages-domain>/api/auth/google/callback`
    - Optional plain vars (already set in `wrangler.toml`):
      - `STORAGE_LIMIT_BYTES = 9663676416`
      - `MAX_FILE_SIZE_BYTES = 524288000`

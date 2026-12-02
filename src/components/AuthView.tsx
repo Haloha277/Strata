@@ -1,10 +1,54 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, Cloud, Eye, EyeOff, Lock, Mail, ShieldCheck, User } from 'lucide-react';
-import { loginAccount, registerAccount, type GlobalQuotaInfo } from '../services/vaultApi';
+import {
+  claimGoogleAuth,
+  getGoogleAuthUrl,
+  loginAccount,
+  registerAccount,
+  type GlobalQuotaInfo,
+} from '../services/vaultApi';
 import type { UserProfile } from '../types/storage';
 
 interface AuthViewProps {
   onAuthenticated: (payload: { user: UserProfile; quota?: GlobalQuotaInfo }) => void;
+}
+
+function GoogleIcon() {
+  return (
+    <svg className="h-4 w-4 shrink-0" viewBox="0 0 48 48" aria-hidden="true">
+      <path
+        fill="#EA4335"
+        d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+      />
+      <path
+        fill="#4285F4"
+        d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+      />
+      <path
+        fill="#34A853"
+        d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+      />
+    </svg>
+  );
+}
+
+function isTrustedOAuthOrigin(origin: string): boolean {
+  if (origin === window.location.origin) return true;
+  try {
+    const parsed = new URL(origin);
+    return (
+      parsed.hostname.endsWith('.run.app') ||
+      parsed.hostname.endsWith('.pages.dev') ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1'
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function AuthView({ onAuthenticated }: AuthViewProps) {
@@ -14,7 +58,116 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
   const [displayName, setDisplayName] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+
+  const stopPopupPolling = () => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  };
+
+  // Display redirect-mode Google OAuth errors if returning to "/" on standalone mobile
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const oauthError = params.get('oauth_error');
+    if (oauthError) {
+      setErrorMsg(oauthError);
+      params.delete('oauth_error');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, []);
+
+  // Listen for cross-origin / same-origin postMessage from Google OAuth popup
+  useEffect(() => {
+    const handleMessage = async (event: MessageEvent) => {
+      if (!isTrustedOAuthOrigin(event.origin)) return;
+      const data = event.data as { type?: string; claimToken?: string; error?: string } | null;
+      if (!data || !data.type) return;
+
+      if (data.type === 'OAUTH_AUTH_SUCCESS' && data.claimToken) {
+        stopPopupPolling();
+        try {
+          const result = await claimGoogleAuth(data.claimToken);
+          onAuthenticated({ user: result.user, quota: result.quota });
+        } catch (err) {
+          setErrorMsg(err instanceof Error ? err.message : 'Failed to complete Google sign-in.');
+        } finally {
+          setGoogleLoading(false);
+        }
+      } else if (data.type === 'OAUTH_AUTH_ERROR') {
+        stopPopupPolling();
+        setErrorMsg(data.error || 'Google authentication was cancelled or failed.');
+        setGoogleLoading(false);
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      stopPopupPolling();
+    };
+  }, [onAuthenticated]);
+
+  const handleGoogleContinue = async () => {
+    if (loading || googleLoading) return;
+    setErrorMsg(null);
+    setGoogleLoading(true);
+
+    const insideIframe = window.self !== window.top;
+    const preferDirectRedirect = !insideIframe && window.innerWidth < 768;
+
+    let popup: Window | null = null;
+    if (!preferDirectRedirect) {
+      const width = 520;
+      const height = 660;
+      const left = Math.max(0, window.screenX + (window.outerWidth - width) / 2);
+      const top = Math.max(0, window.screenY + (window.outerHeight - height) / 2);
+      popup = window.open(
+        'about:blank',
+        'stratavault_google_oauth',
+        `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`
+      );
+      popupRef.current = popup;
+    }
+
+    try {
+      const { url } = await getGoogleAuthUrl();
+
+      if (preferDirectRedirect || (!popup && !insideIframe)) {
+        window.location.assign(url);
+        return;
+      }
+
+      if (!popup || popup.closed) {
+        setErrorMsg('Popup window was blocked. Please allow popups for this site and try again.');
+        setGoogleLoading(false);
+        return;
+      }
+
+      popup.location.replace(url);
+
+      stopPopupPolling();
+      pollTimerRef.current = window.setInterval(() => {
+        if (popupRef.current && popupRef.current.closed) {
+          stopPopupPolling();
+          setGoogleLoading(false);
+        }
+      }, 500);
+    } catch (err) {
+      if (popup && !popup.closed) {
+        popup.close();
+      }
+      stopPopupPolling();
+      setErrorMsg(err instanceof Error ? err.message : 'Could not start Google sign-in.');
+      setGoogleLoading(false);
+    }
+  };
 
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -76,16 +229,16 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
               Zero-cost persistent cloud storage built for clarity and speed.
             </h1>
             <p className="text-sm text-slate-300 leading-relaxed max-w-md">
-              Powered by Cloudflare Workers, D1 metadata storage, and R2 object persistence. Upload files and nested folders, preview media in-browser, package ZIP exports, and publish to Global.
+              Powered by Cloudflare Workers and D1 persistent storage. Upload files and nested folders, preview media in-browser, package ZIP exports, and publish to Global.
             </p>
             <div className="grid grid-cols-1 gap-3 pt-2 text-sm text-slate-200">
               <div className="flex items-center gap-2.5">
                 <CheckCircle2 className="h-4 w-4 text-blue-400 shrink-0" />
-                <span>Persistent R2 &amp; D1 storage surviving logouts &amp; cache clears</span>
+                <span>Persistent cloud storage surviving logouts &amp; cache clears</span>
               </div>
               <div className="flex items-center gap-2.5">
                 <ShieldCheck className="h-4 w-4 text-blue-400 shrink-0" />
-                <span>PBKDF2 password hashing, HTTP-only cookies &amp; 9 GB free-tier quota guard</span>
+                <span>PBKDF2 hashing, HTTP-only cookies &amp; Google Sign-In</span>
               </div>
             </div>
           </div>
@@ -109,6 +262,25 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
             <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
               Access your persistent files and shared collections from any device.
             </p>
+          </div>
+
+          {/* Continue with Google Button */}
+          <button
+            type="button"
+            onClick={handleGoogleContinue}
+            disabled={loading || googleLoading}
+            className="w-full min-h-[46px] flex items-center justify-center gap-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/90 text-slate-800 dark:text-slate-100 px-4 py-2.5 text-sm font-medium shadow-xs transition-colors disabled:opacity-50"
+          >
+            <GoogleIcon />
+            <span>{googleLoading ? 'Connecting to Google...' : 'Continue with Google'}</span>
+          </button>
+
+          <div className="relative my-5 flex items-center">
+            <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
+            <span className="mx-3 text-[11px] font-medium uppercase tracking-wider text-slate-400 dark:text-slate-500">
+              or with email
+            </span>
+            <div className="flex-grow border-t border-slate-200 dark:border-slate-800" />
           </div>
 
           <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 mb-5">
@@ -214,7 +386,7 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
 
             <button
               type="submit"
-              disabled={loading}
+              disabled={loading || googleLoading}
               className="w-full min-h-[46px] flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 text-sm font-medium transition-colors disabled:opacity-50"
             >
               <span>{loading ? 'Please wait...' : mode === 'signin' ? 'Sign In' : 'Create Account'}</span>

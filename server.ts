@@ -114,6 +114,9 @@ const localEnv: WorkerEnv = {
   STORAGE_LIMIT_BYTES: process.env.STORAGE_LIMIT_BYTES || String(400 * 1024 * 1024),
   MAX_FILE_SIZE_BYTES: process.env.MAX_FILE_SIZE_BYTES || String(10 * 1024 * 1024),
   MAX_DIRECT_UPLOAD_BYTES: process.env.MAX_DIRECT_UPLOAD_BYTES || String(10 * 1024 * 1024),
+  APP_URL: process.env.APP_URL,
+  GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
+  GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
 };
 
 async function bridgeExpressToWorker(req: ExpressRequest, res: ExpressResponse): Promise<void> {

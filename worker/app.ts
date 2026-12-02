@@ -1,6 +1,9 @@
 import {
   handleAuthMe,
   handleDeleteAccount,
+  handleGoogleAuthUrl,
+  handleGoogleCallback,
+  handleGoogleClaim,
   handleLogin,
   handleLogout,
   handleRegister,
@@ -87,6 +90,11 @@ export async function handleApiRequest(request: Request, env: WorkerEnv): Promis
     if (path === '/api/auth/login' && method === 'POST') return handleLogin(request, env);
     if (path === '/api/auth/logout' && method === 'POST') return handleLogout(request, env);
     if (path === '/api/auth/me' && method === 'GET') return handleAuthMe(request, env);
+    if (path === '/api/auth/google/url' && method === 'GET') return handleGoogleAuthUrl(request, env);
+    if ((path === '/api/auth/google/callback' || path === '/api/auth/google/callback/') && method === 'GET') {
+      return handleGoogleCallback(request, env);
+    }
+    if (path === '/api/auth/google/claim' && method === 'POST') return handleGoogleClaim(request, env);
     if (path === '/api/auth/profile' && method === 'PATCH') return handleUpdateAccountProfile(request, env);
     if (path === '/api/auth/preferences' && method === 'PATCH') return handleUpdatePreferences(request, env);
     if (path === '/api/auth/account' && method === 'DELETE') return handleDeleteAccount(request, env);

@@ -115,6 +115,31 @@ export async function logoutAccount(): Promise<void> {
   setCsrfToken(null);
 }
 
+export async function getGoogleAuthUrl(): Promise<{ url: string; callbackUrl: string }> {
+  const originParam = encodeURIComponent(window.location.origin);
+  const res = await apiFetch(`/api/auth/google/url?origin=${originParam}`, { method: 'GET' });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, 'Google Sign-In is unavailable'));
+  }
+  return (await res.json()) as { url: string; callbackUrl: string };
+}
+
+export async function claimGoogleAuth(
+  claimToken: string
+): Promise<{ user: UserProfile; csrfToken: string; quota?: GlobalQuotaInfo }> {
+  const res = await apiFetch('/api/auth/google/claim', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ claimToken }),
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, 'Failed to complete Google sign-in'));
+  }
+  const data = (await res.json()) as { user: UserProfile; csrfToken: string; quota?: GlobalQuotaInfo };
+  setCsrfToken(data.csrfToken);
+  return data;
+}
+
 export async function updateUserProfileInfo(
   _uid: string,
   displayName: string,

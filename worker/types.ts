@@ -17,6 +17,9 @@ export interface WorkerEnv {
   STORAGE_LIMIT_BYTES?: string;
   MAX_FILE_SIZE_BYTES?: string;
   MAX_DIRECT_UPLOAD_BYTES?: string;
+  APP_URL?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
 }
 
 export type FileCategoryType =
