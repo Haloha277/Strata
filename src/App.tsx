@@ -26,7 +26,7 @@ import { ToastContainer } from './components/ToastContainer';
 import { UploadQueueDrawer } from './components/UploadQueueDrawer';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from './lib/firebase';
-import { generateId, getPublicFileUrl, getShareUrl } from './lib/fileUtils';
+import { formatBytes, generateId, getPublicFileUrl, getShareUrl } from './lib/fileUtils';
 import { getDictionary } from './lib/i18n';
 import {
   bulkUpdateFilePublicationStatus,
@@ -341,9 +341,50 @@ export default function App() {
     [profile, pushToast, refreshVaultState]
   );
 
+  const filterFilesForQuota = useCallback(
+    (incoming: File[]): File[] => {
+      if (!profile) return [];
+      const quotaLimit = profile.storageQuotaBytes || DEFAULT_FREE_QUOTA_BYTES;
+      const usedBytes = files.reduce((acc, f) => acc + f.size, 0);
+      const queuedBytes = uploadTasks
+        .filter((t) => t.status === 'queued' || t.status === 'uploading' || t.status === 'finalizing')
+        .reduce((acc, t) => acc + t.size, 0);
+      const initialRemaining = Math.max(0, quotaLimit - usedBytes - queuedBytes);
+
+      if (initialRemaining <= 0) {
+        pushToast('error', 'Storage is full', 'Delete existing files to free up space before uploading.');
+        return [];
+      }
+
+      let remaining = initialRemaining;
+      const accepted: File[] = [];
+      let skippedCount = 0;
+
+      for (const file of incoming) {
+        if (file.size <= remaining) {
+          accepted.push(file);
+          remaining -= file.size;
+        } else {
+          skippedCount += 1;
+        }
+      }
+
+      if (skippedCount > 0) {
+        pushToast(
+          'error',
+          'Not enough storage space',
+          `Skipped ${skippedCount} file(s) because only ${formatBytes(initialRemaining)} of storage remains.`
+        );
+      }
+
+      return accepted;
+    },
+    [files, profile, pushToast, uploadTasks]
+  );
+
   const enqueueFiles = useCallback(
     async (incoming: Array<{ file: File; folderId: string }>) => {
-      if (!profile) return;
+      if (!profile || incoming.length === 0) return;
 
       const newTasks: UploadTask[] = incoming.map(({ file, folderId }) => ({
         localId: generateId('up'),
@@ -373,7 +414,7 @@ export default function App() {
 
   const handleStandardFileUpload = async (fileList: FileList | File[], targetFolderId?: string) => {
     if (!profile) return;
-    const arr = Array.from(fileList);
+    const arr = filterFilesForQuota(Array.from(fileList));
     if (arr.length === 0) return;
 
     const folderCache = new Map<string, string>();
@@ -425,17 +466,15 @@ export default function App() {
       return;
     }
 
-    const collected: Array<{ file: File; folderId: string }> = [];
+    const rawEntries: Array<{ file: File; segments: string[] }> = [];
 
-    const walkEntry = async (entry: FileSystemEntry, parentFolderId: string): Promise<void> => {
+    const walkEntry = async (entry: FileSystemEntry, segments: string[]): Promise<void> => {
       if (entry.isFile) {
         const fileEntry = entry as FileSystemFileEntry;
         const file = await new Promise<File>((resolve, reject) => fileEntry.file(resolve, reject));
-        collected.push({ file, folderId: parentFolderId });
+        rawEntries.push({ file, segments });
       } else if (entry.isDirectory) {
         const dirEntry = entry as FileSystemDirectoryEntry;
-        const existing = folders.find((f) => f.parentId === parentFolderId && f.name === entry.name);
-        const created = existing || (await createFolderRecord(profile.uid, entry.name, parentFolderId));
         const reader = dirEntry.createReader();
         const readAll = async (): Promise<FileSystemEntry[]> => {
           const all: FileSystemEntry[] = [];
@@ -449,15 +488,46 @@ export default function App() {
           return all;
         };
         const children = await readAll();
+        const nextSegments = [...segments, entry.name];
         for (const child of children) {
-          await walkEntry(child, created.id);
+          await walkEntry(child, nextSegments);
         }
       }
     };
 
     for (const entry of entries) {
-      await walkEntry(entry, targetFolderId || 'root');
+      await walkEntry(entry, []);
     }
+
+    const allowedSet = new Set(filterFilesForQuota(rawEntries.map((r) => r.file)));
+    if (allowedSet.size === 0) return;
+
+    const destinationBase = targetFolderId || 'root';
+    const folderCache = new Map<string, string>();
+    const collected: Array<{ file: File; folderId: string }> = [];
+
+    for (const item of rawEntries) {
+      if (!allowedSet.has(item.file)) continue;
+      let parent = destinationBase;
+      let pathKey = destinationBase;
+      for (const seg of item.segments) {
+        pathKey = `${pathKey}/${seg}`;
+        if (folderCache.has(pathKey)) {
+          parent = folderCache.get(pathKey)!;
+        } else {
+          const existing = folders.find((f) => f.parentId === parent && f.name === seg);
+          if (existing) {
+            parent = existing.id;
+          } else {
+            const created = await createFolderRecord(profile.uid, seg, parent);
+            parent = created.id;
+          }
+          folderCache.set(pathKey, parent);
+        }
+      }
+      collected.push({ file: item.file, folderId: parent });
+    }
+
     if (collected.length > 0) {
       await enqueueFiles(collected);
     }
@@ -1283,7 +1353,9 @@ export default function App() {
           }}
           onRetryTask={(localId) => {
             const task = uploadTasks.find((t) => t.localId === localId);
-            if (task) void runUploadTask(task);
+            if (task) {
+              void runUploadTask({ ...task, uploadedBytes: 0, progress: 0, error: undefined });
+            }
           }}
           onClearCompleted={() => {
             setUploadTasks((prev) =>

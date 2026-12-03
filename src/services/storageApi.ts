@@ -12,9 +12,10 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { classifyCategory, generateId, getExtension, sanitizeInputName } from '../lib/fileUtils';
+import { classifyCategory, formatBytes, generateId, getExtension, sanitizeInputName } from '../lib/fileUtils';
 import type {
   FileAnalyticsPayload,
   FileCategory,
@@ -28,7 +29,7 @@ import type {
   PublicPublisherSummary,
   PublicSharePayload,
 } from '../types/storage';
-import { hashPublicationPassword, mapFileDoc, toIsoString } from './vaultApi';
+import { getUserStorageUsage, hashPublicationPassword, toIsoString } from './vaultApi';
 
 export interface UploadResult {
   storageKey: string;
@@ -38,15 +39,57 @@ export interface UploadResult {
   file?: FileRecord;
 }
 
-const FIRESTORE_CHUNK_SIZE_BYTES = 450 * 1024; // 450 KiB (safely below Firestore 1 MiB document ceiling)
-const MAX_FREE_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MiB per file
+const FIRESTORE_CHUNK_SIZE_BYTES = 750 * 1024; // 750 KiB (safely below Firestore 1 MiB document ceiling)
+const UPLOAD_CHUNK_CONCURRENCY = 4;
+const DOWNLOAD_CHUNK_CONCURRENCY = 8;
+const DELETE_BATCH_LIMIT = 400;
 const MAX_ZIP_FILES = 50;
-const MAX_ZIP_TOTAL_BYTES = 35 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES = 250 * 1024 * 1024;
 
 const blobUrlCache = new Map<string, string>();
 const unlockedFileSessionTokens = new Map<string, string>();
+const activeUploadReservations = new Map<string, Map<string, number>>();
 
-async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array> {
+function getReservedBytesForUser(uid: string, excludeId?: string): number {
+  const userMap = activeUploadReservations.get(uid);
+  if (!userMap) return 0;
+  let sum = 0;
+  for (const [id, bytes] of userMap.entries()) {
+    if (id !== excludeId) sum += bytes;
+  }
+  return sum;
+}
+
+function setUploadReservation(uid: string, reservationId: string, bytes: number): void {
+  let userMap = activeUploadReservations.get(uid);
+  if (!userMap) {
+    userMap = new Map<string, number>();
+    activeUploadReservations.set(uid, userMap);
+  }
+  userMap.set(reservationId, bytes);
+}
+
+function clearUploadReservation(uid: string, reservationId: string): void {
+  const userMap = activeUploadReservations.get(uid);
+  if (!userMap) return;
+  userMap.delete(reservationId);
+  if (userMap.size === 0) {
+    activeUploadReservations.delete(uid);
+  }
+}
+
+function extractChunkBytes(rawData: Bytes | Uint8Array | undefined): Uint8Array<ArrayBuffer> {
+  if (rawData && typeof (rawData as Bytes).toUint8Array === 'function') {
+    const view = (rawData as Bytes).toUint8Array();
+    return new Uint8Array(view);
+  }
+  if (rawData instanceof Uint8Array) {
+    return new Uint8Array(rawData);
+  }
+  return new Uint8Array(0);
+}
+
+async function readFileChunkPartsFromFirestore(fileId: string): Promise<Uint8Array<ArrayBuffer>[]> {
   if (!fileId || fileId.startsWith('blob_')) {
     throw new Error('Preview and download are unavailable because this legacy file has no Firestore cloud chunks. You can delete and re-upload it.');
   }
@@ -65,30 +108,35 @@ async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array> {
   const fileMeta = fileSnap.exists() ? (fileSnap.data() as Record<string, unknown>) : null;
   const declaredChunkCount = Number(fileMeta?.chunkCount || 0);
 
-  let ordered: Array<{ index: number; bytes: Uint8Array }> = [];
+  let ordered: Array<{ index: number; bytes: Uint8Array<ArrayBuffer> }> = [];
 
   if (declaredChunkCount > 0) {
-    const chunkSnaps = await Promise.all(
-      Array.from({ length: declaredChunkCount }, (_, i) => {
-        const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
-        return getDoc(doc(db, 'files', fileId, 'chunks', chunkDocId)).catch((err) =>
-          handleFirestoreError(err, OperationType.GET, `files/${fileId}/chunks/${chunkDocId}`)
-        );
+    const results: Array<{ index: number; bytes: Uint8Array<ArrayBuffer> } | null> = new Array(
+      declaredChunkCount
+    ).fill(null);
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(DOWNLOAD_CHUNK_CONCURRENCY, declaredChunkCount) }, async () => {
+        while (cursor < declaredChunkCount) {
+          const idx = cursor;
+          cursor += 1;
+          const chunkDocId = `chk_${String(idx).padStart(4, '0')}`;
+          const snap = await getDoc(doc(db, 'files', fileId, 'chunks', chunkDocId)).catch((err) =>
+            handleFirestoreError(err, OperationType.GET, `files/${fileId}/chunks/${chunkDocId}`)
+          );
+          if (snap.exists()) {
+            const raw = snap.data() as { index?: number; data?: Bytes | Uint8Array };
+            results[idx] = {
+              index: Number(raw.index ?? idx),
+              bytes: extractChunkBytes(raw.data),
+            };
+          }
+        }
       })
     );
 
-    ordered = chunkSnaps
-      .filter((s) => s.exists())
-      .map((s) => {
-        const raw = s.data() as { index?: number; data?: Bytes | Uint8Array };
-        const bytes =
-          raw.data && typeof (raw.data as Bytes).toUint8Array === 'function'
-            ? (raw.data as Bytes).toUint8Array()
-            : raw.data instanceof Uint8Array
-            ? raw.data
-            : new Uint8Array(0);
-        return { index: Number(raw.index || 0), bytes };
-      })
+    ordered = results
+      .filter((r): r is { index: number; bytes: Uint8Array<ArrayBuffer> } => Boolean(r))
       .sort((a, b) => a.index - b.index);
   } else if (String(fileMeta?.storageKey || '').startsWith('blob_')) {
     ordered = [];
@@ -104,13 +152,10 @@ async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array> {
       ordered = chunksSnap.docs
         .map((d) => {
           const raw = d.data() as { index?: number; data?: Bytes | Uint8Array };
-          const bytes =
-            raw.data && typeof (raw.data as Bytes).toUint8Array === 'function'
-              ? (raw.data as Bytes).toUint8Array()
-              : raw.data instanceof Uint8Array
-              ? raw.data
-              : new Uint8Array(0);
-          return { index: Number(raw.index || 0), bytes };
+          return {
+            index: Number(raw.index || 0),
+            bytes: extractChunkBytes(raw.data),
+          };
         })
         .sort((a, b) => a.index - b.index);
     }
@@ -121,13 +166,18 @@ async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array> {
     throw new Error('File content is not stored in Firestore chunks for this legacy item.');
   }
 
+  return ordered.map((c) => c.bytes);
+}
+
+async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array<ArrayBuffer>> {
+  const parts = await readFileChunkPartsFromFirestore(fileId);
   let totalLen = 0;
-  for (const c of ordered) totalLen += c.bytes.length;
+  for (const part of parts) totalLen += part.length;
   const combined = new Uint8Array(totalLen);
   let offset = 0;
-  for (const c of ordered) {
-    combined.set(c.bytes, offset);
-    offset += c.bytes.length;
+  for (const part of parts) {
+    combined.set(part, offset);
+    offset += part.length;
   }
   return combined;
 }
@@ -136,10 +186,8 @@ async function getBlobUrlForFile(fileId: string, mimeType: string): Promise<stri
   const cached = blobUrlCache.get(fileId);
   if (cached) return cached;
 
-  const bytes = await readFileBytesFromFirestore(fileId);
-  const safeBytes = new Uint8Array(bytes.byteLength);
-  safeBytes.set(bytes);
-  const blob = new Blob([safeBytes], { type: mimeType || 'application/octet-stream' });
+  const parts = await readFileChunkPartsFromFirestore(fileId);
+  const blob = new Blob(parts, { type: mimeType || 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   blobUrlCache.set(fileId, url);
   return url;
@@ -157,129 +205,174 @@ export async function uploadFileToVault(
   if (!current) {
     throw new Error('Authentication required. Please sign in with Google.');
   }
-  if (file.size > MAX_FREE_FILE_SIZE_BYTES) {
-    throw new Error('File exceeds the 10 MB per-file free-tier limit.');
-  }
   if (options.signal?.aborted) {
     throw new DOMException('Upload cancelled', 'AbortError');
   }
 
   const fileId = generateId('fil');
-  const cleanName = sanitizeInputName(file.name, 255);
-  const ext = getExtension(cleanName);
-  const mimeType = (file.type || 'application/octet-stream').slice(0, 160);
-  const category = classifyCategory(cleanName, mimeType);
-  const folderId = options.folderId || 'root';
+  const reservationId = fileId;
 
-  const arrayBuffer = await file.arrayBuffer();
-  const fullBytes = new Uint8Array(arrayBuffer);
-  const chunkCount = Math.max(1, Math.ceil(fullBytes.length / FIRESTORE_CHUNK_SIZE_BYTES));
+  const usage = await getUserStorageUsage(current.uid);
+  const reservedByOthers = getReservedBytesForUser(current.uid, reservationId);
+  const availableBytes = Math.max(0, usage.quotaBytes - usage.usedBytes - reservedByOthers);
 
-  let publisherDisplayName = current.displayName || 'Vault User';
-  let publisherUsername = '';
-  let publisherPhotoURL = current.photoURL || '';
-  try {
-    const userSnap = await getDoc(doc(db, 'users', current.uid));
-    if (userSnap.exists()) {
-      const u = userSnap.data();
-      publisherDisplayName = String(u.displayName || publisherDisplayName);
-      publisherUsername = String(u.username || '');
-      publisherPhotoURL = String(u.photoURL || publisherPhotoURL);
-    }
-  } catch {
-    // ignore fallback
+  if (availableBytes <= 0) {
+    throw new Error('Storage is full. Delete existing files to free up space before uploading.');
+  }
+  if (file.size > availableBytes) {
+    throw new Error(
+      `Not enough storage space (${formatBytes(availableBytes)} left, "${file.name}" is ${formatBytes(file.size)}).`
+    );
   }
 
-  const nowIso = new Date().toISOString();
+  setUploadReservation(current.uid, reservationId, file.size);
 
   try {
-    await setDoc(doc(db, 'files', fileId), {
-      id: fileId,
-      ownerId: current.uid,
-      folderId,
-      name: cleanName,
-      extension: ext,
-      mimeType,
-      category,
-      size: fullBytes.length,
-      storageKey: fileId,
-      chunkCount,
-      isFavorite: false,
-      isShared: false,
-      shareToken: '',
-      description: '',
-      publicationStatus: 'private',
-      passwordProtected: false,
-      allowDownload: true,
-      publishedAt: '',
-      viewCount: 0,
-      downloadCount: 0,
-      publisherDisplayName: publisherDisplayName.slice(0, 100),
-      publisherUsername: publisherUsername.slice(0, 40),
-      publisherPhotoURL: publisherPhotoURL.slice(0, 1024),
-      lastAccessedAt: nowIso,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `files/${fileId}`);
-  }
+    const cleanName = sanitizeInputName(file.name, 255);
+    const ext = getExtension(cleanName);
+    const mimeType = (file.type || 'application/octet-stream').slice(0, 160);
+    const category = classifyCategory(cleanName, mimeType);
+    const folderId = options.folderId || 'root';
+    const totalBytes = file.size;
+    const chunkCount = Math.max(1, Math.ceil(totalBytes / FIRESTORE_CHUNK_SIZE_BYTES));
 
-  try {
-    for (let i = 0; i < chunkCount; i += 1) {
-      if (options.signal?.aborted) {
-        throw new DOMException('Upload cancelled', 'AbortError');
+    let publisherDisplayName = current.displayName || 'Vault User';
+    let publisherUsername = '';
+    let publisherPhotoURL = current.photoURL || '';
+    try {
+      const userSnap = await getDoc(doc(db, 'users', current.uid));
+      if (userSnap.exists()) {
+        const u = userSnap.data();
+        publisherDisplayName = String(u.displayName || publisherDisplayName);
+        publisherUsername = String(u.username || '');
+        publisherPhotoURL = String(u.photoURL || publisherPhotoURL);
       }
-      const start = i * FIRESTORE_CHUNK_SIZE_BYTES;
-      const end = Math.min(fullBytes.length, start + FIRESTORE_CHUNK_SIZE_BYTES);
-      const slice = fullBytes.subarray(start, end);
-      const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
-
-      await setDoc(doc(db, 'files', fileId, 'chunks', chunkDocId), {
-        ownerId: current.uid,
-        index: i,
-        data: Bytes.fromUint8Array(slice),
-      });
-
-      options.onProgress(end, Math.max(1, fullBytes.length));
+    } catch {
+      // ignore fallback
     }
-  } catch (err) {
-    // Roll back partial file on failure/abort
-    await deleteDoc(doc(db, 'files', fileId)).catch(() => undefined);
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
-    handleFirestoreError(err, OperationType.CREATE, `files/${fileId}/chunks`);
-  }
 
-  options.onProgress(file.size, file.size);
+    const nowIso = new Date().toISOString();
 
-  return {
-    storageKey: fileId,
-    size: fullBytes.length,
-    mimeType,
-    fileName: cleanName,
-    file: {
-      id: fileId,
-      ownerId: current.uid,
-      folderId,
-      name: cleanName,
-      extension: ext,
-      mimeType,
-      category,
-      size: fullBytes.length,
+    try {
+      await setDoc(doc(db, 'files', fileId), {
+        id: fileId,
+        ownerId: current.uid,
+        folderId,
+        name: cleanName,
+        extension: ext,
+        mimeType,
+        category,
+        size: totalBytes,
+        storageKey: fileId,
+        chunkCount,
+        isFavorite: false,
+        isShared: false,
+        shareToken: '',
+        description: '',
+        publicationStatus: 'private',
+        passwordProtected: false,
+        allowDownload: true,
+        publishedAt: '',
+        viewCount: 0,
+        downloadCount: 0,
+        publisherDisplayName: publisherDisplayName.slice(0, 100),
+        publisherUsername: publisherUsername.slice(0, 40),
+        publisherPhotoURL: publisherPhotoURL.slice(0, 1024),
+        lastAccessedAt: nowIso,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `files/${fileId}`);
+    }
+
+    const uploadedChunkIndices: number[] = [];
+    let completedBytes = 0;
+
+    try {
+      let nextChunkIndex = 0;
+      const workerCount = Math.min(UPLOAD_CHUNK_CONCURRENCY, chunkCount);
+
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (true) {
+            if (options.signal?.aborted) {
+              throw new DOMException('Upload cancelled', 'AbortError');
+            }
+            const chunkIndex = nextChunkIndex;
+            if (chunkIndex >= chunkCount) break;
+            nextChunkIndex += 1;
+
+            const start = chunkIndex * FIRESTORE_CHUNK_SIZE_BYTES;
+            const end = Math.min(totalBytes, start + FIRESTORE_CHUNK_SIZE_BYTES);
+            const sliceBuffer = totalBytes === 0 ? new ArrayBuffer(0) : await file.slice(start, end).arrayBuffer();
+            const sliceBytes = new Uint8Array(sliceBuffer);
+            const chunkDocId = `chk_${String(chunkIndex).padStart(4, '0')}`;
+
+            if (options.signal?.aborted) {
+              throw new DOMException('Upload cancelled', 'AbortError');
+            }
+
+            await setDoc(doc(db, 'files', fileId, 'chunks', chunkDocId), {
+              ownerId: current.uid,
+              index: chunkIndex,
+              data: Bytes.fromUint8Array(sliceBytes),
+            });
+
+            uploadedChunkIndices.push(chunkIndex);
+            completedBytes += sliceBytes.byteLength;
+            options.onProgress(Math.min(totalBytes, completedBytes), Math.max(1, totalBytes));
+          }
+        })
+      );
+    } catch (err) {
+      // Roll back uploaded chunks before deleting parent file doc
+      for (let i = 0; i < uploadedChunkIndices.length; i += DELETE_BATCH_LIMIT) {
+        const batch = writeBatch(db);
+        const batchSlice = uploadedChunkIndices.slice(i, i + DELETE_BATCH_LIMIT);
+        for (const idx of batchSlice) {
+          batch.delete(doc(db, 'files', fileId, 'chunks', `chk_${String(idx).padStart(4, '0')}`));
+        }
+        await batch.commit().catch(() => undefined);
+      }
+      await deleteDoc(doc(db, 'files', fileId)).catch(() => undefined);
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+      handleFirestoreError(err, OperationType.CREATE, `files/${fileId}/chunks`);
+    }
+
+    options.onProgress(totalBytes, totalBytes);
+
+    return {
       storageKey: fileId,
-      isFavorite: false,
-      isShared: false,
-      shareToken: '',
-      description: '',
-      publicationStatus: 'private',
-      passwordProtected: false,
-      allowDownload: true,
-      publishedAt: '',
-      lastAccessedAt: nowIso,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    },
-  };
+      size: totalBytes,
+      mimeType,
+      fileName: cleanName,
+      file: {
+        id: fileId,
+        ownerId: current.uid,
+        folderId,
+        name: cleanName,
+        extension: ext,
+        mimeType,
+        category,
+        size: totalBytes,
+        storageKey: fileId,
+        isFavorite: false,
+        isShared: false,
+        shareToken: '',
+        description: '',
+        publicationStatus: 'private',
+        passwordProtected: false,
+        allowDownload: true,
+        publishedAt: '',
+        lastAccessedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    };
+  } finally {
+    clearUploadReservation(current.uid, reservationId);
+  }
 }
 
 export async function getSignedStreamUrl(
@@ -327,7 +420,7 @@ export async function downloadZipArchive(
     const bytes = await readFileBytesFromFirestore(item.storageKey);
     totalBytes += bytes.length;
     if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
-      throw new Error('Selected files exceed the 35 MB ZIP archive ceiling.');
+      throw new Error('Selected files exceed the 250 MB browser ZIP archive ceiling.');
     }
 
     let entryName = sanitizeInputName(item.name, 180);

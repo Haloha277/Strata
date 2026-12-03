@@ -384,6 +384,49 @@ export async function updateUserPreferences(
   }
 }
 
+const FIRESTORE_BATCH_LIMIT = 400;
+
+async function deleteRefsInBatches(refs: Array<ReturnType<typeof doc>>): Promise<void> {
+  for (let i = 0; i < refs.length; i += FIRESTORE_BATCH_LIMIT) {
+    const batch = writeBatch(db);
+    const slice = refs.slice(i, i + FIRESTORE_BATCH_LIMIT);
+    for (const ref of slice) {
+      batch.delete(ref);
+    }
+    await batch.commit();
+  }
+}
+
+export async function getUserStorageUsage(uid: string): Promise<{
+  usedBytes: number;
+  quotaBytes: number;
+  remainingBytes: number;
+}> {
+  let userSnap;
+  let filesSnap;
+  try {
+    [userSnap, filesSnap] = await Promise.all([
+      getDoc(doc(db, 'users', uid)),
+      getDocs(query(collection(db, 'files'), where('ownerId', '==', uid))),
+    ]);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `quota/${uid}`);
+  }
+
+  const userData = userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+  const quotaBytes = Number(userData?.storageQuotaBytes || DEFAULT_FREE_QUOTA_BYTES);
+  const usedBytes = filesSnap.docs.reduce(
+    (acc, d) => acc + Number((d.data() as Record<string, unknown>).size || 0),
+    0
+  );
+
+  return {
+    usedBytes,
+    quotaBytes,
+    remainingBytes: Math.max(0, quotaBytes - usedBytes),
+  };
+}
+
 async function deleteFileChunksAndSecrets(fileId: string): Promise<void> {
   const currentUid = auth.currentUser?.uid || '';
   let fileData: Record<string, unknown> | null = null;
@@ -398,21 +441,27 @@ async function deleteFileChunksAndSecrets(fileId: string): Promise<void> {
   const ownerId = currentUid || String(fileData?.ownerId || '');
   const declaredChunkCount = Number(fileData?.chunkCount || 0);
 
-  // 1. Delete chunks while parent files/{fileId} still exists
+  // 1. Delete chunks in <=400-op batches while parent files/{fileId} still exists
   if (declaredChunkCount > 0) {
+    const chunkRefs = Array.from({ length: declaredChunkCount }, (_, i) => {
+      const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
+      return doc(db, 'files', fileId, 'chunks', chunkDocId);
+    });
     try {
-      const chunkBatch = writeBatch(db);
-      for (let i = 0; i < declaredChunkCount; i += 1) {
-        const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
-        chunkBatch.delete(doc(db, 'files', fileId, 'chunks', chunkDocId));
-      }
-      await chunkBatch.commit();
+      await deleteRefsInBatches(chunkRefs);
     } catch {
-      // Fallback to individual chunk deletes if some chunk IDs differ
-      for (let i = 0; i < declaredChunkCount; i += 1) {
-        const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
-        await deleteDoc(doc(db, 'files', fileId, 'chunks', chunkDocId)).catch(() => undefined);
-      }
+      // Fallback to bounded parallel individual chunk deletes if some chunk IDs differ
+      const concurrency = 8;
+      let cursor = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, chunkRefs.length) }, async () => {
+          while (cursor < chunkRefs.length) {
+            const idx = cursor;
+            cursor += 1;
+            await deleteDoc(chunkRefs[idx]).catch(() => undefined);
+          }
+        })
+      );
     }
   } else if (ownerId) {
     try {
@@ -420,9 +469,7 @@ async function deleteFileChunksAndSecrets(fileId: string): Promise<void> {
         query(collection(db, 'files', fileId, 'chunks'), where('ownerId', '==', ownerId))
       );
       if (!chunksSnap.empty) {
-        const chunkBatch = writeBatch(db);
-        chunksSnap.forEach((d) => chunkBatch.delete(d.ref));
-        await chunkBatch.commit();
+        await deleteRefsInBatches(chunksSnap.docs.map((d) => d.ref));
       }
     } catch {
       // Legacy files with no chunks subcollection do not block file deletion
@@ -462,12 +509,12 @@ export async function deleteAccountDataAndVault(): Promise<void> {
   for (const f of filesSnap.docs) {
     await deleteFileChunksAndSecrets(f.id);
   }
-  const batch = writeBatch(db);
-  foldersSnap.forEach((d) => batch.delete(d.ref));
-  sharesSnap.forEach((d) => batch.delete(d.ref));
-  batch.delete(doc(db, 'publicProfiles', uid));
-  batch.delete(doc(db, 'users', uid));
-  await batch.commit();
+  await deleteRefsInBatches([
+    ...foldersSnap.docs.map((d) => d.ref),
+    ...sharesSnap.docs.map((d) => d.ref),
+    doc(db, 'publicProfiles', uid),
+    doc(db, 'users', uid),
+  ]);
 
   await signOut(auth);
 }
@@ -656,14 +703,13 @@ export async function deleteFolderCascade(folder: FolderRecord): Promise<void> {
     }
   }
 
-  const batch = writeBatch(db);
-  for (const fid of folderIds) {
-    batch.delete(doc(db, 'folders', fid));
-  }
+  const refsToDelete: Array<ReturnType<typeof doc>> = Array.from(folderIds).map((fid) =>
+    doc(db, 'folders', fid)
+  );
   if (folder.shareToken) {
-    batch.delete(doc(db, 'shares', folder.shareToken));
+    refsToDelete.push(doc(db, 'shares', folder.shareToken));
   }
-  await batch.commit();
+  await deleteRefsInBatches(refsToDelete);
 }
 
 export async function renameFileRecord(file: FileRecord, newName: string): Promise<void> {
@@ -703,6 +749,13 @@ export async function copyFilesBatch(
   files: FileRecord[],
   targetFolderId: string
 ): Promise<void> {
+  if (files.length === 0) return;
+  const usage = await getUserStorageUsage(ownerId);
+  const totalCopyBytes = files.reduce((acc, f) => acc + f.size, 0);
+  if (usage.remainingBytes <= 0 || totalCopyBytes > usage.remainingBytes) {
+    throw new Error('Storage is full. Delete existing files to free up space before copying.');
+  }
+
   for (const src of files) {
     const newId = generateId('fil');
     const srcSnap = await getDoc(doc(db, 'files', src.id));
@@ -740,15 +793,26 @@ export async function copyFilesBatch(
       });
 
       const chunksSnap = await getDocs(collection(db, 'files', src.id, 'chunks'));
-      for (const chunkDoc of chunksSnap.docs) {
-        const cData = chunkDoc.data();
-        await setDoc(doc(db, 'files', newId, 'chunks', chunkDoc.id), {
-          ownerId,
-          index: cData.index,
-          data: cData.data,
-        });
-      }
+      const chunkDocs = chunksSnap.docs;
+      const concurrency = 4;
+      let cursor = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, chunkDocs.length) }, async () => {
+          while (cursor < chunkDocs.length) {
+            const idx = cursor;
+            cursor += 1;
+            const chunkDoc = chunkDocs[idx];
+            const cData = chunkDoc.data();
+            await setDoc(doc(db, 'files', newId, 'chunks', chunkDoc.id), {
+              ownerId,
+              index: cData.index,
+              data: cData.data,
+            });
+          }
+        })
+      );
     } catch (err) {
+      await deleteFileChunksAndSecrets(newId).catch(() => undefined);
       handleFirestoreError(err, OperationType.CREATE, `files/${newId}`);
     }
   }

@@ -114,9 +114,9 @@ export function UploadQueueDrawer({
                   </div>
 
                   {task.status === 'failed' && task.error ? (
-                    <p className="mt-1 text-[11px] text-red-600 dark:text-red-400 flex items-center gap-1">
-                      <AlertCircle className="h-3 w-3 shrink-0" />
-                      <span className="truncate">{task.error}</span>
+                    <p className="mt-1 text-[11px] text-red-600 dark:text-red-400 flex items-start gap-1">
+                      <AlertCircle className="h-3 w-3 shrink-0 mt-0.5" />
+                      <span className="break-words leading-snug">{task.error}</span>
                     </p>
                   ) : (
                     <div className="mt-1.5 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">

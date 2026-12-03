@@ -117,11 +117,11 @@ service cloud.firestore {
       data.category in ['images', 'videos', 'documents', 'audio', 'archives', 'software', 'code', 'other'] &&
       data.size is number &&
       data.size >= 0 &&
-      data.size <= 10485760 &&
+      data.size <= 1099511627776 &&
       isValidStr(data.storageKey, 1, 160) &&
       data.chunkCount is number &&
       data.chunkCount >= 1 &&
-      data.chunkCount <= 64 &&
+      data.chunkCount <= 100000 &&
       data.isFavorite is bool &&
       data.isShared is bool &&
       isValidStr(data.shareToken, 0, 128) &&
@@ -148,9 +148,9 @@ service cloud.firestore {
       data.ownerId == request.auth.uid &&
       data.index is number &&
       data.index >= 0 &&
-      data.index < 64 &&
+      data.index < 100000 &&
       data.data is bytes &&
-      data.data.size() <= 600000;
+      data.data.size() <= 800000;
     }
 
     function isValidPublicationSecret(data, fileId) {
@@ -293,6 +293,8 @@ service cloud.firestore {
         incoming().ownerId == request.auth.uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
+        (!exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+          incoming().size <= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.storageQuotaBytes) &&
         (incoming().folderId == 'root' ||
           (exists(/databases/$(database)/documents/folders/$(incoming().folderId)) &&
            get(/databases/$(database)/documents/folders/$(incoming().folderId)).data.ownerId == request.auth.uid));
