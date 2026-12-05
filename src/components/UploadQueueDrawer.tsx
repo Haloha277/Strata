@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AlertCircle, CheckCircle2, ChevronDown, ChevronUp, RefreshCw, UploadCloud, X } from 'lucide-react';
 import { formatBytes } from '../lib/fileUtils';
@@ -11,7 +11,7 @@ interface UploadQueueDrawerProps {
   onClearCompleted: () => void;
 }
 
-export function UploadQueueDrawer({
+export const UploadQueueDrawer = memo(function UploadQueueDrawer({
   tasks,
   onCancelTask,
   onRetryTask,
@@ -76,12 +76,12 @@ export function UploadQueueDrawer({
       </div>
 
       {/* Overall progress bar */}
-      <div className="h-1 w-full bg-slate-100 dark:bg-slate-800">
+      <div className="h-1 w-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
         <div
-          className={`h-full transition-all duration-150 ${
+          className={`h-full w-full origin-left transition-transform duration-150 will-change-transform ${
             failedCount > 0 && activeCount === 0 ? 'bg-red-500' : 'bg-blue-600'
           }`}
-          style={{ width: `${overallProgress}%` }}
+          style={{ transform: `scaleX(${overallProgress / 100})` }}
         />
       </div>
 
@@ -121,14 +121,16 @@ export function UploadQueueDrawer({
                   ) : (
                     <div className="mt-1.5 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                       <div
-                        className={`h-full rounded-full transition-all duration-150 ${
+                        className={`h-full w-full rounded-full origin-left transition-transform duration-150 will-change-transform ${
                           task.status === 'completed'
                             ? 'bg-emerald-500'
                             : task.status === 'cancelled'
                             ? 'bg-slate-400'
                             : 'bg-blue-600'
                         }`}
-                        style={{ width: `${task.status === 'completed' ? 100 : task.progress}%` }}
+                        style={{
+                          transform: `scaleX(${(task.status === 'completed' ? 100 : task.progress) / 100})`,
+                        }}
                       />
                     </div>
                   )}
@@ -166,4 +168,4 @@ export function UploadQueueDrawer({
       </AnimatePresence>
     </motion.div>
   );
-}
+});

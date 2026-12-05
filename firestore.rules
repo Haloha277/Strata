@@ -335,14 +335,21 @@ service cloud.firestore {
             (isSignedIn() && get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid)
           );
         allow list: if (isSignedIn() && existing().ownerId == request.auth.uid) ||
-          (exists(/databases/$(database)/documents/files/$(fileId)) &&
-            get(/databases/$(database)/documents/files/$(fileId)).data.publicationStatus in ['public', 'unlisted']);
+          (exists(/databases/$(database)/documents/files/$(fileId)) && (
+            get(/databases/$(database)/documents/files/$(fileId)).data.publicationStatus in ['public', 'unlisted'] ||
+            (get(/databases/$(database)/documents/files/$(fileId)).data.shareToken != '' &&
+              exists(/databases/$(database)/documents/shares/$(get(/databases/$(database)/documents/files/$(fileId)).data.shareToken)) &&
+              get(/databases/$(database)/documents/shares/$(get(/databases/$(database)/documents/files/$(fileId)).data.shareToken)).data.enabled == true)
+          ));
         allow create: if isVerifiedUser() &&
           isValidId(fileId) &&
           isValidId(chunkId) &&
-          isValidFileChunk(incoming()) &&
-          exists(/databases/$(database)/documents/files/$(fileId)) &&
-          get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid;
+          isValidFileChunk(incoming()) && (
+            (exists(/databases/$(database)/documents/files/$(fileId)) &&
+             get(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid) ||
+            (existsAfter(/databases/$(database)/documents/files/$(fileId)) &&
+             getAfter(/databases/$(database)/documents/files/$(fileId)).data.ownerId == request.auth.uid)
+          );
         allow update: if false;
         allow delete: if isVerifiedUser() &&
           isValidId(fileId) &&

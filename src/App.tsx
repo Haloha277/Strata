@@ -56,6 +56,7 @@ import {
 import {
   downloadSingleFile,
   downloadZipArchive,
+  evictBlobUrlCache,
   getPublicFileStreamUrl,
   recordPublicFileDownload,
   recordPublicFileView,
@@ -136,6 +137,7 @@ export default function App() {
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const lastSelectedIdRef = useRef<string | null>(null);
+  const lastProgressFlushRef = useRef<Map<string, { time: number; pct: number }>>(new Map());
 
   const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -279,60 +281,95 @@ export default function App() {
     };
   }, [currentUid, refreshVaultState]);
 
-  // Execute a single upload task cleanly
+  // Execute a single upload task cleanly with throttled UI progress updates
   const runUploadTask = useCallback(
-    async (task: UploadTask) => {
+    async (
+      task: UploadTask,
+      batchContext?: {
+        baseUsedBytes: number;
+        completedBytes: number;
+        onSucceeded: () => void;
+      }
+    ) => {
       if (!profile) return;
       const controller = new AbortController();
+      lastProgressFlushRef.current.delete(task.localId);
 
       setUploadTasks((prev) =>
         prev.map((t) =>
           t.localId === task.localId
-            ? { ...t, status: 'uploading', error: undefined, abortController: controller }
+            ? { ...t, status: 'uploading', uploadedBytes: 0, progress: 0, error: undefined, abortController: controller }
             : t
         )
       );
 
       try {
-        await uploadFileToVault(task.file, {
+        const res = await uploadFileToVault(task.file, {
           folderId: task.folderId || 'root',
           signal: controller.signal,
+          publisherProfile: {
+            displayName: profile.displayName || 'Vault User',
+            username: profile.username || '',
+            photoURL: profile.photoURL || '',
+            storageQuotaBytes: profile.storageQuotaBytes || DEFAULT_FREE_QUOTA_BYTES,
+          },
+          knownUsedBytes: batchContext
+            ? batchContext.baseUsedBytes + batchContext.completedBytes
+            : undefined,
           onProgress: (uploadedBytes, totalBytes) => {
             const pct = totalBytes > 0 ? Math.min(99, Math.round((uploadedBytes / totalBytes) * 100)) : 99;
-            setUploadTasks((prev) =>
-              prev.map((t) =>
+            const now = performance.now();
+            const prev = lastProgressFlushRef.current.get(task.localId);
+            if (prev && pct === prev.pct) return;
+            if (prev && pct < 99 && now - prev.time < 100) return;
+            lastProgressFlushRef.current.set(task.localId, { time: now, pct });
+
+            setUploadTasks((prevTasks) =>
+              prevTasks.map((t) =>
                 t.localId === task.localId ? { ...t, uploadedBytes, progress: pct } : t
               )
             );
           },
         });
 
-        setUploadTasks((prev) =>
-          prev.map((t) =>
-            t.localId === task.localId ? { ...t, status: 'finalizing', progress: 99 } : t
-          )
-        );
+        if (batchContext) {
+          batchContext.completedBytes += res.size;
+          batchContext.onSucceeded();
+        }
 
-        await refreshVaultState();
+        if (res.file) {
+          const uploadedRecord = res.file;
+          setFiles((prev) => [uploadedRecord, ...prev.filter((f) => f.id !== uploadedRecord.id)]);
+        }
 
+        lastProgressFlushRef.current.delete(task.localId);
         setUploadTasks((prev) =>
           prev.map((t) =>
             t.localId === task.localId
-              ? { ...t, status: 'completed', uploadedBytes: t.size, progress: 100 }
+              ? { ...t, status: 'completed', uploadedBytes: t.size, progress: 100, abortController: undefined }
               : t
           )
         );
+
+        if (!batchContext) {
+          void refreshVaultState();
+        }
       } catch (err) {
+        lastProgressFlushRef.current.delete(task.localId);
         if (err instanceof DOMException && err.name === 'AbortError') {
           setUploadTasks((prev) =>
-            prev.map((t) => (t.localId === task.localId ? { ...t, status: 'cancelled' } : t))
+            prev.map((t) =>
+              t.localId === task.localId ? { ...t, status: 'cancelled', abortController: undefined } : t
+            )
           );
           return;
         }
         const message = err instanceof Error ? err.message : 'Upload failed.';
         setUploadTasks((prev) =>
           prev.map((t) =>
-            t.localId === task.localId ? { ...t, status: 'failed', error: message } : t
+            t.localId === task.localId
+              ? { ...t, status: 'failed', error: message, abortController: undefined }
+              : t
           )
         );
         pushToast('error', `Upload failed: ${task.fileName}`, message);
@@ -399,17 +436,33 @@ export default function App() {
 
       setUploadTasks((prev) => [...newTasks, ...prev]);
 
-      // Run up to 3 concurrent uploads
-      const queue = [...newTasks];
-      const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+      let succeededCount = 0;
+      const batchContext = {
+        baseUsedBytes: files.reduce((acc, f) => acc + f.size, 0),
+        completedBytes: 0,
+        onSucceeded: () => {
+          succeededCount += 1;
+        },
+      };
+
+      // Prioritize smallest files first for immediate completion; adapt concurrency to file sizes
+      const queue = [...newTasks].sort((a, b) => a.size - b.size);
+      const hasLargeFiles = queue.some((t) => t.size > 5 * 1024 * 1024);
+      const maxWorkers = hasLargeFiles ? 2 : 5;
+
+      const workers = Array.from({ length: Math.min(maxWorkers, queue.length) }, async () => {
         while (queue.length > 0) {
           const next = queue.shift();
-          if (next) await runUploadTask(next);
+          if (next) await runUploadTask(next, batchContext);
         }
       });
       await Promise.all(workers);
+
+      if (succeededCount > 0) {
+        void refreshVaultState();
+      }
     },
-    [profile, runUploadTask]
+    [files, profile, refreshVaultState, runUploadTask]
   );
 
   const handleStandardFileUpload = async (fileList: FileList | File[], targetFolderId?: string) => {
@@ -438,6 +491,7 @@ export default function App() {
               parent = existing.id;
             } else {
               const created = await createFolderRecord(profile.uid, seg, parent);
+              setFolders((prev) => [created, ...prev]);
               parent = created.id;
             }
             folderCache.set(pathKey, parent);
@@ -520,6 +574,7 @@ export default function App() {
             parent = existing.id;
           } else {
             const created = await createFolderRecord(profile.uid, seg, parent);
+            setFolders((prev) => [created, ...prev]);
             parent = created.id;
           }
           folderCache.set(pathKey, parent);
@@ -570,7 +625,11 @@ export default function App() {
         );
         pushToast('success', 'ZIP archive ready', `${file.name}.zip download started.`);
       } else if (action === 'share') {
-        const existingShare = shares.find((s) => s.shareToken === file.shareToken);
+        const existingShare = shares.find(
+          (s) =>
+            (file.shareToken && s.shareToken === file.shareToken) ||
+            (s.resourceType === 'file' && s.resourceId === file.id)
+        );
         setShareModalState({
           resourceType: 'file',
           resourceId: file.id,
@@ -579,21 +638,31 @@ export default function App() {
           existingShare,
         });
       } else if (action === 'copyLink') {
-        const existingShare = shares.find((s) => s.shareToken === file.shareToken && s.enabled);
-        const token =
-          existingShare?.shareToken ||
-          (await createOrUpdateShareLink({
-            ownerId: profile.uid,
-            existingToken: file.shareToken || undefined,
-            resourceType: 'file',
-            resourceId: file.id,
-            title: file.name,
-            permission: 'download',
-            enabled: true,
-            expiresAt: '',
-            files: [file],
-          }));
-        if (!existingShare) await refreshVaultState();
+        const existingShare = shares.find(
+          (s) =>
+            (file.shareToken && s.shareToken === file.shareToken) ||
+            (s.resourceType === 'file' && s.resourceId === file.id)
+        );
+        const isExpired = Boolean(
+          existingShare?.expiresAt &&
+            !Number.isNaN(Date.parse(existingShare.expiresAt)) &&
+            Date.parse(existingShare.expiresAt) < Date.now()
+        );
+        const needsSync = !existingShare || !existingShare.enabled || isExpired;
+        const token = needsSync
+          ? await createOrUpdateShareLink({
+              ownerId: profile.uid,
+              existingToken: existingShare?.shareToken || file.shareToken || undefined,
+              resourceType: 'file',
+              resourceId: file.id,
+              title: file.name,
+              permission: existingShare?.permission || 'download',
+              enabled: true,
+              expiresAt: isExpired ? '' : existingShare?.expiresAt || '',
+              files: [file],
+            })
+          : existingShare.shareToken;
+        if (needsSync) await refreshVaultState();
         const url = getShareUrl(token);
         await navigator.clipboard.writeText(url);
         pushToast('success', 'Share link copied', url);
@@ -785,7 +854,11 @@ export default function App() {
         pushToast('success', 'ZIP archive ready', `${folder.name}.zip download started.`);
       } else if (action === 'share') {
         const nested = getFilesInsideFolderTree(folder.id);
-        const existingShare = shares.find((s) => s.shareToken === folder.shareToken);
+        const existingShare = shares.find(
+          (s) =>
+            (folder.shareToken && s.shareToken === folder.shareToken) ||
+            (s.resourceType === 'folder' && s.resourceId === folder.id)
+        );
         setShareModalState({
           resourceType: 'folder',
           resourceId: folder.id,
@@ -799,19 +872,36 @@ export default function App() {
           pushToast('info', 'Empty folder', 'Upload files into this folder before sharing.');
           return;
         }
-        const token =
-          folder.shareToken ||
-          (await createOrUpdateShareLink({
-            ownerId: profile.uid,
-            resourceType: 'folder',
-            resourceId: folder.id,
-            title: folder.name,
-            permission: 'download',
-            enabled: true,
-            expiresAt: '',
-            files: nested,
-          }));
-        if (!folder.shareToken) await refreshVaultState();
+        const existingShare = shares.find(
+          (s) =>
+            (folder.shareToken && s.shareToken === folder.shareToken) ||
+            (s.resourceType === 'folder' && s.resourceId === folder.id)
+        );
+        const isExpired = Boolean(
+          existingShare?.expiresAt &&
+            !Number.isNaN(Date.parse(existingShare.expiresAt)) &&
+            Date.parse(existingShare.expiresAt) < Date.now()
+        );
+        const expectedIds = nested.slice(0, 50).map((f) => f.id);
+        const contentsChanged =
+          !existingShare ||
+          existingShare.resourceIds.length !== expectedIds.length ||
+          expectedIds.some((id, idx) => existingShare.resourceIds[idx] !== id);
+        const needsSync = !existingShare || !existingShare.enabled || isExpired || contentsChanged;
+        const token = needsSync
+          ? await createOrUpdateShareLink({
+              ownerId: profile.uid,
+              existingToken: existingShare?.shareToken || folder.shareToken || undefined,
+              resourceType: 'folder',
+              resourceId: folder.id,
+              title: folder.name,
+              permission: existingShare?.permission || 'download',
+              enabled: true,
+              expiresAt: isExpired ? '' : existingShare?.expiresAt || '',
+              files: nested,
+            })
+          : existingShare.shareToken;
+        if (needsSync) await refreshVaultState();
         const url = getShareUrl(token);
         await navigator.clipboard.writeText(url);
         pushToast('success', 'Folder link copied', url);
@@ -876,10 +966,13 @@ export default function App() {
         );
         pushToast('success', 'ZIP archive generated', `${selectedFiles.length} files archived.`);
       } else if (action === 'share') {
+        if (selectedFiles.length > 50) {
+          pushToast('info', 'Share link limit', 'Each collection share link supports up to 50 files.');
+        }
         setShareModalState({
           resourceType: 'collection',
           resourceId: generateId('col'),
-          title: `${selectedFiles.length} Selected Files`,
+          title: `${Math.min(selectedFiles.length, 50)} Selected Files`,
           files: selectedFiles,
         });
       } else if (action === 'move') {
@@ -1196,6 +1289,7 @@ export default function App() {
               }}
               onBulkDeletePublications={async (targetFiles) => {
                 await deleteFilesBatch(targetFiles);
+                targetFiles.forEach((f) => evictBlobUrlCache(f.id));
                 await refreshVaultState();
                 setPubRefreshSignal((n) => n + 1);
                 pushToast('success', 'Deleted published files', `${targetFiles.length} file(s) deleted.`);
@@ -1376,7 +1470,11 @@ export default function App() {
               previewState.resolveStreamUrl
                 ? undefined
                 : (f) => {
-                    const existingShare = shares.find((s) => s.shareToken === f.shareToken);
+                    const existingShare = shares.find(
+                      (s) =>
+                        (f.shareToken && s.shareToken === f.shareToken) ||
+                        (s.resourceType === 'file' && s.resourceId === f.id)
+                    );
                     setShareModalState({
                       resourceType: 'file',
                       resourceId: f.id,
@@ -1398,6 +1496,9 @@ export default function App() {
             title={shareModalState.title}
             files={shareModalState.files}
             existingShare={shareModalState.existingShare}
+            onProvisioned={() => {
+              void refreshVaultState();
+            }}
             onClose={() => {
               setShareModalState(null);
               void refreshVaultState();
@@ -1547,6 +1648,7 @@ export default function App() {
             },
             deleteFilesBatch: async (targetFiles) => {
               await deleteFilesBatch(targetFiles);
+              targetFiles.forEach((f) => evictBlobUrlCache(f.id));
               await refreshVaultState();
               setPubRefreshSignal((n) => n + 1);
             },

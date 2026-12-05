@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Calendar,
   Check,
   Copy,
+  ExternalLink,
   Globe,
   Lock,
   Mail,
@@ -25,8 +26,19 @@ interface ShareModalProps {
   files: FileRecord[];
   existingShare?: ShareLinkRecord;
   onClose: () => void;
+  onProvisioned?: () => void;
   onSuccess: (message: string, shareUrl?: string) => void;
   onError: (message: string) => void;
+}
+
+function toLocalDatetimeInputValue(iso: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
 }
 
 export function ShareModal({
@@ -37,6 +49,7 @@ export function ShareModal({
   files,
   existingShare,
   onClose,
+  onProvisioned,
   onSuccess,
   onError,
 }: ShareModalProps) {
@@ -46,11 +59,12 @@ export function ShareModal({
     existingShare?.expiresAt ? 'custom' : 'never'
   );
   const [customExpiry, setCustomExpiry] = useState(
-    existingShare?.expiresAt ? existingShare.expiresAt.slice(0, 16) : ''
+    existingShare?.expiresAt ? toLocalDatetimeInputValue(existingShare.expiresAt) : ''
   );
   const [shareToken, setShareToken] = useState(existingShare?.shareToken || '');
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
+  const autoProvisionPromiseRef = useRef<Promise<string> | null>(null);
 
   const computeExpiresAt = (): string => {
     if (expiryMode === 'never') return '';
@@ -66,24 +80,31 @@ export function ShareModal({
   };
 
   useEffect(() => {
-    // Automatically provision an active link if opening share modal for an unshared resource
+    // Automatically provision an active link once if opening share modal for an unshared resource
     if (!existingShare && files.length > 0 && !shareToken) {
       let active = true;
       setSaving(true);
-      void createOrUpdateShareLink({
-        ownerId,
-        resourceType,
-        resourceId,
-        title,
-        permission: 'download',
-        enabled: true,
-        expiresAt: '',
-        files,
-      })
+      if (!autoProvisionPromiseRef.current) {
+        autoProvisionPromiseRef.current = createOrUpdateShareLink({
+          ownerId,
+          resourceType,
+          resourceId,
+          title,
+          permission: 'download',
+          enabled: true,
+          expiresAt: '',
+          files,
+        });
+      }
+      void autoProvisionPromiseRef.current
         .then((token) => {
-          if (active) setShareToken(token);
+          if (active) {
+            setShareToken(token);
+            onProvisioned?.();
+          }
         })
         .catch((err) => {
+          autoProvisionPromiseRef.current = null;
           if (active) onError(err instanceof Error ? err.message : 'Could not create share link.');
         })
         .finally(() => {
@@ -93,9 +114,40 @@ export function ShareModal({
         active = false;
       };
     }
-  }, [existingShare, files, ownerId, resourceType, resourceId, title, shareToken, onError]);
+  }, [existingShare, files, ownerId, resourceType, resourceId, title, shareToken, onError, onProvisioned]);
 
   const publicUrl = shareToken ? getShareUrl(shareToken) : '';
+
+  const handleToggleEnabled = async () => {
+    const nextEnabled = !enabled;
+    setEnabled(nextEnabled);
+    if (!shareToken || files.length === 0) return;
+
+    setSaving(true);
+    try {
+      const token = await createOrUpdateShareLink({
+        ownerId,
+        existingToken: shareToken,
+        resourceType,
+        resourceId,
+        title,
+        permission,
+        enabled: nextEnabled,
+        expiresAt: computeExpiresAt(),
+        files,
+      });
+      setShareToken(token);
+      onSuccess(
+        nextEnabled ? 'Public link is now active' : 'Public access paused',
+        getShareUrl(token)
+      );
+    } catch (err) {
+      setEnabled(!nextEnabled);
+      onError(err instanceof Error ? err.message : 'Failed to update share status.');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleSaveSettings = async () => {
     if (files.length === 0) {
@@ -126,10 +178,14 @@ export function ShareModal({
 
   const handleCopy = async () => {
     if (!publicUrl) return;
-    await navigator.clipboard.writeText(publicUrl);
-    setCopied(true);
-    onSuccess('Public share link copied to clipboard');
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard.writeText(publicUrl);
+      setCopied(true);
+      onSuccess('Public share link copied to clipboard');
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      onError('Could not copy link automatically. Copy it from the link box instead.');
+    }
   };
 
   const handleNativeShare = async () => {
@@ -137,7 +193,7 @@ export function ShareModal({
     try {
       await navigator.share({
         title: `StrataVault: ${title}`,
-        text: `Access "${title}" on StrataVault`,
+        text: `Download "${title}" on StrataVault`,
         url: publicUrl,
       });
     } catch {
@@ -189,6 +245,8 @@ export function ShareModal({
     }
   };
 
+  const includedCount = Math.min(files.length, 50);
+
   return (
     <div
       role="dialog"
@@ -211,7 +269,8 @@ export function ShareModal({
               Share “{title}”
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              {files.length} file{files.length === 1 ? '' : 's'} included
+              {includedCount} file{includedCount === 1 ? '' : 's'} included
+              {files.length > 50 ? ' (max 50 files per share link)' : ''}
             </p>
           </div>
           <button
@@ -249,7 +308,7 @@ export function ShareModal({
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
                       {enabled
-                        ? 'Anyone with this link can access this share'
+                        ? 'Anyone with this link can open the download page'
                         : 'External visitors cannot open this link right now'}
                     </p>
                   </div>
@@ -258,8 +317,9 @@ export function ShareModal({
                   type="button"
                   role="switch"
                   aria-checked={enabled}
-                  onClick={() => setEnabled((v) => !v)}
-                  className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors ${
+                  disabled={saving}
+                  onClick={handleToggleEnabled}
+                  className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-60 ${
                     enabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
                   }`}
                 >
@@ -274,24 +334,37 @@ export function ShareModal({
               {/* Public Link Bar */}
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Shareable Link
+                  Dedicated Download Page Link
                 </label>
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
                     readOnly
                     value={publicUrl || (saving ? 'Generating link...' : '')}
-                    className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3.5 py-2.5 text-xs font-mono text-slate-700 dark:text-slate-200 focus:outline-none"
+                    onFocus={(e) => e.currentTarget.select()}
+                    className="flex-1 min-w-0 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 px-3.5 py-2.5 text-xs font-mono text-slate-700 dark:text-slate-200 focus:outline-none"
                   />
                   <button
                     type="button"
                     disabled={!publicUrl}
                     onClick={handleCopy}
-                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 text-xs font-medium transition-colors disabled:opacity-50 shrink-0"
+                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-2 text-xs font-medium transition-colors disabled:opacity-50 shrink-0"
                   >
                     {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                     {copied ? 'Copied' : 'Copy'}
                   </button>
+                  {publicUrl && (
+                    <a
+                      href={publicUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Open download page in new tab"
+                      aria-label="Open download page in new tab"
+                      className="min-h-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  )}
                 </div>
               </div>
 

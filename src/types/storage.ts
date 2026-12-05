@@ -115,6 +115,7 @@ export interface PublicSharePayload {
   title: string;
   permission: SharePermission;
   expiresAt: string;
+  createdAt?: string;
   updatedAt: string;
   items: Array<{
     fileId: string;

@@ -697,8 +697,8 @@ export async function deleteFolderCascade(folder: FolderRecord): Promise<void> {
   for (const file of allFiles) {
     if (folderIds.has(file.folderId)) {
       await deleteFileChunksAndSecrets(file.id);
-      if (file.shareToken) {
-        await deleteDoc(doc(db, 'shares', file.shareToken)).catch(() => undefined);
+      if (file.shareToken && file.shareToken !== folder.shareToken) {
+        await detachDeletedFileFromShare(file.id, file.shareToken);
       }
     }
   }
@@ -844,11 +844,37 @@ export async function touchFileLastAccessed(fileId: string): Promise<void> {
   }
 }
 
+async function detachDeletedFileFromShare(fileId: string, shareToken: string): Promise<void> {
+  if (!shareToken) return;
+  try {
+    const shareRef = doc(db, 'shares', shareToken);
+    const snap = await getDoc(shareRef);
+    if (!snap.exists()) return;
+    const data = snap.data() as Record<string, unknown>;
+    const resourceIds = Array.isArray(data.resourceIds) ? data.resourceIds.map(String) : [];
+    const items = Array.isArray(data.items) ? (data.items as Array<Record<string, unknown>>) : [];
+    const nextIds = resourceIds.filter((id) => id !== fileId);
+    const nextItems = items.filter((item) => String(item.fileId || '') !== fileId);
+
+    if (String(data.resourceType || '') === 'file' || nextIds.length === 0) {
+      await deleteDoc(shareRef);
+    } else if (nextIds.length !== resourceIds.length) {
+      await updateDoc(shareRef, {
+        resourceIds: nextIds,
+        items: nextItems,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
 export async function deleteFilesBatch(files: FileRecord[]): Promise<void> {
   for (const file of files) {
     await deleteFileChunksAndSecrets(file.id);
     if (file.shareToken) {
-      await deleteDoc(doc(db, 'shares', file.shareToken)).catch(() => undefined);
+      await detachDeletedFileFromShare(file.id, file.shareToken);
     }
   }
 }
@@ -960,6 +986,31 @@ export async function bulkUpdateFilePublicationStatus(params: {
   }
 }
 
+async function getActiveFallbackSharesMap(
+  ownerId: string,
+  excludedToken: string
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  try {
+    const snap = await getDocs(query(collection(db, 'shares'), where('ownerId', '==', ownerId)));
+    const now = Date.now();
+    for (const d of snap.docs) {
+      if (d.id === excludedToken) continue;
+      const data = d.data() as Record<string, unknown>;
+      if (!data.enabled) continue;
+      const exp = String(data.expiresAt || '');
+      if (exp && !Number.isNaN(Date.parse(exp)) && Date.parse(exp) < now) continue;
+      const ids = Array.isArray(data.resourceIds) ? data.resourceIds.map(String) : [];
+      for (const fid of ids) {
+        if (!map.has(fid)) map.set(fid, d.id);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return map;
+}
+
 export async function createOrUpdateShareLink(params: {
   ownerId: string;
   existingToken?: string;
@@ -983,6 +1034,7 @@ export async function createOrUpdateShareLink(params: {
     extension: f.extension,
     category: f.category,
   }));
+  const cleanTitle = sanitizeInputName(params.title || 'Shared Files', 255) || 'Shared Files';
 
   const shareRef = doc(db, 'shares', shareToken);
   const existing = await getDoc(shareRef);
@@ -994,7 +1046,7 @@ export async function createOrUpdateShareLink(params: {
         resourceId: params.resourceId,
         resourceIds,
         items,
-        title: sanitizeInputName(params.title, 255),
+        title: cleanTitle,
         permission: params.permission,
         enabled: params.enabled,
         expiresAt: params.expiresAt || '',
@@ -1008,7 +1060,7 @@ export async function createOrUpdateShareLink(params: {
         resourceId: params.resourceId,
         resourceIds,
         items,
-        title: sanitizeInputName(params.title, 255),
+        title: cleanTitle,
         permission: params.permission,
         enabled: params.enabled,
         expiresAt: params.expiresAt || '',
@@ -1020,22 +1072,31 @@ export async function createOrUpdateShareLink(params: {
     handleFirestoreError(err, OperationType.WRITE, `shares/${shareToken}`);
   }
 
-  const batch = writeBatch(db);
-  if (params.resourceType === 'folder') {
-    batch.update(doc(db, 'folders', params.resourceId), {
-      isShared: params.enabled,
-      shareToken: params.enabled ? shareToken : '',
-      updatedAt: serverTimestamp(),
-    });
+  const fallbackMap = params.enabled
+    ? null
+    : await getActiveFallbackSharesMap(params.ownerId, shareToken);
+
+  const updates: Promise<unknown>[] = [];
+  if (params.resourceType === 'folder' && params.resourceId) {
+    updates.push(
+      updateDoc(doc(db, 'folders', params.resourceId), {
+        isShared: params.enabled,
+        shareToken: params.enabled ? shareToken : '',
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined)
+    );
   }
   for (const f of boundedFiles) {
-    batch.update(doc(db, 'files', f.id), {
-      isShared: params.enabled,
-      shareToken: params.enabled ? shareToken : '',
-      updatedAt: serverTimestamp(),
-    });
+    const nextToken = params.enabled ? shareToken : fallbackMap?.get(f.id) || '';
+    updates.push(
+      updateDoc(doc(db, 'files', f.id), {
+        isShared: Boolean(nextToken),
+        shareToken: nextToken,
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined)
+    );
   }
-  await batch.commit().catch(() => undefined);
+  await Promise.all(updates);
 
   return shareToken;
 }
@@ -1047,20 +1108,30 @@ export async function revokeAndDeleteShare(share: ShareLinkRecord): Promise<void
     handleFirestoreError(err, OperationType.DELETE, `shares/${share.shareToken}`);
   }
 
-  const batch = writeBatch(db);
+  const ownerId = auth.currentUser?.uid || share.ownerId;
+  const fallbackMap = ownerId
+    ? await getActiveFallbackSharesMap(ownerId, share.shareToken)
+    : new Map<string, string>();
+
+  const updates: Promise<unknown>[] = [];
   if (share.resourceType === 'folder' && share.resourceId) {
-    batch.update(doc(db, 'folders', share.resourceId), {
-      isShared: false,
-      shareToken: '',
-      updatedAt: serverTimestamp(),
-    });
+    updates.push(
+      updateDoc(doc(db, 'folders', share.resourceId), {
+        isShared: false,
+        shareToken: '',
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined)
+    );
   }
   for (const fid of share.resourceIds) {
-    batch.update(doc(db, 'files', fid), {
-      isShared: false,
-      shareToken: '',
-      updatedAt: serverTimestamp(),
-    });
+    const fallbackToken = fallbackMap.get(fid) || '';
+    updates.push(
+      updateDoc(doc(db, 'files', fid), {
+        isShared: Boolean(fallbackToken),
+        shareToken: fallbackToken,
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined)
+    );
   }
-  await batch.commit().catch(() => undefined);
+  await Promise.all(updates);
 }

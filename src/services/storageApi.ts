@@ -40,7 +40,10 @@ export interface UploadResult {
 }
 
 const FIRESTORE_CHUNK_SIZE_BYTES = 750 * 1024; // 750 KiB (safely below Firestore 1 MiB document ceiling)
-const UPLOAD_CHUNK_CONCURRENCY = 4;
+const ATOMIC_BATCH_MAX_CHUNKS = 4; // <= 3 MiB uploads in 1 single atomic writeBatch round-trip
+const LARGE_FILE_CHUNK_BATCH_SIZE = 2; // 1.5 MiB per writeBatch for very large files
+const UPLOAD_CHUNK_CONCURRENCY = 8;
+const UPLOAD_BATCH_CONCURRENCY = 6;
 const DOWNLOAD_CHUNK_CONCURRENCY = 8;
 const DELETE_BATCH_LIMIT = 400;
 const MAX_ZIP_FILES = 50;
@@ -49,6 +52,14 @@ const MAX_ZIP_TOTAL_BYTES = 250 * 1024 * 1024;
 const blobUrlCache = new Map<string, string>();
 const unlockedFileSessionTokens = new Map<string, string>();
 const activeUploadReservations = new Map<string, Map<string, number>>();
+
+export function evictBlobUrlCache(fileId: string): void {
+  const existing = blobUrlCache.get(fileId);
+  if (existing) {
+    URL.revokeObjectURL(existing);
+    blobUrlCache.delete(fileId);
+  }
+}
 
 function getReservedBytesForUser(uid: string, excludeId?: string): number {
   const userMap = activeUploadReservations.get(uid);
@@ -89,7 +100,10 @@ function extractChunkBytes(rawData: Bytes | Uint8Array | undefined): Uint8Array<
   return new Uint8Array(0);
 }
 
-async function readFileChunkPartsFromFirestore(fileId: string): Promise<Uint8Array<ArrayBuffer>[]> {
+async function readFileChunkPartsFromFirestore(
+  fileId: string,
+  onProgress?: (downloadedBytes: number, totalBytes: number) => void
+): Promise<Uint8Array<ArrayBuffer>[]> {
   if (!fileId || fileId.startsWith('blob_')) {
     throw new Error('Preview and download are unavailable because this legacy file has no Firestore cloud chunks. You can delete and re-upload it.');
   }
@@ -107,8 +121,10 @@ async function readFileChunkPartsFromFirestore(fileId: string): Promise<Uint8Arr
 
   const fileMeta = fileSnap.exists() ? (fileSnap.data() as Record<string, unknown>) : null;
   const declaredChunkCount = Number(fileMeta?.chunkCount || 0);
+  const declaredSize = Number(fileMeta?.size || 0);
 
   let ordered: Array<{ index: number; bytes: Uint8Array<ArrayBuffer> }> = [];
+  let loadedBytes = 0;
 
   if (declaredChunkCount > 0) {
     const results: Array<{ index: number; bytes: Uint8Array<ArrayBuffer> } | null> = new Array(
@@ -126,10 +142,16 @@ async function readFileChunkPartsFromFirestore(fileId: string): Promise<Uint8Arr
           );
           if (snap.exists()) {
             const raw = snap.data() as { index?: number; data?: Bytes | Uint8Array };
+            const bytes = extractChunkBytes(raw.data);
             results[idx] = {
               index: Number(raw.index ?? idx),
-              bytes: extractChunkBytes(raw.data),
+              bytes,
             };
+            loadedBytes += bytes.length;
+            if (onProgress) {
+              const total = Math.max(1, declaredSize || loadedBytes);
+              onProgress(Math.min(total, loadedBytes), total);
+            }
           }
         }
       })
@@ -152,16 +174,21 @@ async function readFileChunkPartsFromFirestore(fileId: string): Promise<Uint8Arr
       ordered = chunksSnap.docs
         .map((d) => {
           const raw = d.data() as { index?: number; data?: Bytes | Uint8Array };
+          const bytes = extractChunkBytes(raw.data);
+          loadedBytes += bytes.length;
           return {
             index: Number(raw.index || 0),
-            bytes: extractChunkBytes(raw.data),
+            bytes,
           };
         })
         .sort((a, b) => a.index - b.index);
+      if (onProgress) {
+        const total = Math.max(1, declaredSize || loadedBytes);
+        onProgress(Math.min(total, loadedBytes), total);
+      }
     }
   }
 
-  const declaredSize = Number(fileMeta?.size || 0);
   if (ordered.length === 0 && declaredSize > 0) {
     throw new Error('File content is not stored in Firestore chunks for this legacy item.');
   }
@@ -169,8 +196,11 @@ async function readFileChunkPartsFromFirestore(fileId: string): Promise<Uint8Arr
   return ordered.map((c) => c.bytes);
 }
 
-async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array<ArrayBuffer>> {
-  const parts = await readFileChunkPartsFromFirestore(fileId);
+async function readFileBytesFromFirestore(
+  fileId: string,
+  onProgress?: (downloadedBytes: number, totalBytes: number) => void
+): Promise<Uint8Array<ArrayBuffer>> {
+  const parts = await readFileChunkPartsFromFirestore(fileId, onProgress);
   let totalLen = 0;
   for (const part of parts) totalLen += part.length;
   const combined = new Uint8Array(totalLen);
@@ -182,11 +212,18 @@ async function readFileBytesFromFirestore(fileId: string): Promise<Uint8Array<Ar
   return combined;
 }
 
-async function getBlobUrlForFile(fileId: string, mimeType: string): Promise<string> {
+async function getBlobUrlForFile(
+  fileId: string,
+  mimeType: string,
+  onProgress?: (downloadedBytes: number, totalBytes: number) => void
+): Promise<string> {
   const cached = blobUrlCache.get(fileId);
-  if (cached) return cached;
+  if (cached) {
+    onProgress?.(1, 1);
+    return cached;
+  }
 
-  const parts = await readFileChunkPartsFromFirestore(fileId);
+  const parts = await readFileChunkPartsFromFirestore(fileId, onProgress);
   const blob = new Blob(parts, { type: mimeType || 'application/octet-stream' });
   const url = URL.createObjectURL(blob);
   blobUrlCache.set(fileId, url);
@@ -199,6 +236,13 @@ export async function uploadFileToVault(
     folderId?: string;
     onProgress: (uploadedBytes: number, totalBytes: number) => void;
     signal?: AbortSignal;
+    publisherProfile?: {
+      displayName: string;
+      username: string;
+      photoURL: string;
+      storageQuotaBytes: number;
+    };
+    knownUsedBytes?: number;
   }
 ): Promise<UploadResult> {
   const current = auth.currentUser;
@@ -212,9 +256,17 @@ export async function uploadFileToVault(
   const fileId = generateId('fil');
   const reservationId = fileId;
 
-  const usage = await getUserStorageUsage(current.uid);
+  let usedBytes = options.knownUsedBytes;
+  let quotaBytes = options.publisherProfile?.storageQuotaBytes;
+
+  if (typeof usedBytes !== 'number' || typeof quotaBytes !== 'number' || quotaBytes <= 0) {
+    const usage = await getUserStorageUsage(current.uid);
+    usedBytes = usage.usedBytes;
+    quotaBytes = usage.quotaBytes;
+  }
+
   const reservedByOthers = getReservedBytesForUser(current.uid, reservationId);
-  const availableBytes = Math.max(0, usage.quotaBytes - usage.usedBytes - reservedByOthers);
+  const availableBytes = Math.max(0, quotaBytes - usedBytes - reservedByOthers);
 
   if (availableBytes <= 0) {
     throw new Error('Storage is full. Delete existing files to free up space before uploading.');
@@ -236,108 +288,226 @@ export async function uploadFileToVault(
     const totalBytes = file.size;
     const chunkCount = Math.max(1, Math.ceil(totalBytes / FIRESTORE_CHUNK_SIZE_BYTES));
 
-    let publisherDisplayName = current.displayName || 'Vault User';
-    let publisherUsername = '';
-    let publisherPhotoURL = current.photoURL || '';
-    try {
-      const userSnap = await getDoc(doc(db, 'users', current.uid));
-      if (userSnap.exists()) {
-        const u = userSnap.data();
-        publisherDisplayName = String(u.displayName || publisherDisplayName);
-        publisherUsername = String(u.username || '');
-        publisherPhotoURL = String(u.photoURL || publisherPhotoURL);
+    let publisherDisplayName = options.publisherProfile?.displayName || current.displayName || 'Vault User';
+    let publisherUsername = options.publisherProfile?.username || '';
+    let publisherPhotoURL = options.publisherProfile?.photoURL ?? (current.photoURL || '');
+
+    if (!options.publisherProfile) {
+      try {
+        const userSnap = await getDoc(doc(db, 'users', current.uid));
+        if (userSnap.exists()) {
+          const u = userSnap.data();
+          publisherDisplayName = String(u.displayName || publisherDisplayName);
+          publisherUsername = String(u.username || '');
+          publisherPhotoURL = String(u.photoURL || publisherPhotoURL);
+        }
+      } catch {
+        // ignore fallback
       }
-    } catch {
-      // ignore fallback
     }
 
     const nowIso = new Date().toISOString();
+    const fileDocRef = doc(db, 'files', fileId);
+    const fileMetadataPayload = {
+      id: fileId,
+      ownerId: current.uid,
+      folderId,
+      name: cleanName,
+      extension: ext,
+      mimeType,
+      category,
+      size: totalBytes,
+      storageKey: fileId,
+      chunkCount,
+      isFavorite: false,
+      isShared: false,
+      shareToken: '',
+      description: '',
+      publicationStatus: 'private',
+      passwordProtected: false,
+      allowDownload: true,
+      publishedAt: '',
+      viewCount: 0,
+      downloadCount: 0,
+      publisherDisplayName: publisherDisplayName.slice(0, 100),
+      publisherUsername: publisherUsername.slice(0, 40),
+      publisherPhotoURL: publisherPhotoURL.slice(0, 1024),
+      lastAccessedAt: nowIso,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
 
-    try {
-      await setDoc(doc(db, 'files', fileId), {
-        id: fileId,
-        ownerId: current.uid,
-        folderId,
-        name: cleanName,
-        extension: ext,
-        mimeType,
-        category,
-        size: totalBytes,
-        storageKey: fileId,
-        chunkCount,
-        isFavorite: false,
-        isShared: false,
-        shareToken: '',
-        description: '',
-        publicationStatus: 'private',
-        passwordProtected: false,
-        allowDownload: true,
-        publishedAt: '',
-        viewCount: 0,
-        downloadCount: 0,
-        publisherDisplayName: publisherDisplayName.slice(0, 100),
-        publisherUsername: publisherUsername.slice(0, 40),
-        publisherPhotoURL: publisherPhotoURL.slice(0, 1024),
-        lastAccessedAt: nowIso,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `files/${fileId}`);
+    const readChunkSlice = async (chunkIndex: number): Promise<Uint8Array> => {
+      if (totalBytes === 0) return new Uint8Array(0);
+      const start = chunkIndex * FIRESTORE_CHUNK_SIZE_BYTES;
+      const end = Math.min(totalBytes, start + FIRESTORE_CHUNK_SIZE_BYTES);
+      const sliceBuffer = await file.slice(start, end).arrayBuffer();
+      return new Uint8Array(sliceBuffer);
+    };
+
+    if (chunkCount <= ATOMIC_BATCH_MAX_CHUNKS) {
+      // Fast path (<= 3 MiB): read all slices concurrently and commit metadata + all chunks in 1 single RTT
+      const slices = await Promise.all(
+        Array.from({ length: chunkCount }, (_, i) => readChunkSlice(i))
+      );
+      if (options.signal?.aborted) {
+        throw new DOMException('Upload cancelled', 'AbortError');
+      }
+
+      if (totalBytes > 0) {
+        options.onProgress(Math.max(1, Math.round(totalBytes * 0.2)), totalBytes);
+      }
+
+      const batch = writeBatch(db);
+      batch.set(fileDocRef, fileMetadataPayload);
+      for (let i = 0; i < chunkCount; i += 1) {
+        const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
+        batch.set(doc(db, 'files', fileId, 'chunks', chunkDocId), {
+          ownerId: current.uid,
+          index: i,
+          data: Bytes.fromUint8Array(slices[i]),
+        });
+      }
+
+      try {
+        await batch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `files/${fileId}`);
+      }
+    } else {
+      // Multi-chunk fast path (> 3 MiB): commit metadata + initial chunks in 1 atomic batch, then stream remaining chunks
+      const initialChunkCount = 2; // 1.5 MiB with metadata in first RTT
+      const initialSlices = await Promise.all(
+        Array.from({ length: initialChunkCount }, (_, i) => readChunkSlice(i))
+      );
+      if (options.signal?.aborted) {
+        throw new DOMException('Upload cancelled', 'AbortError');
+      }
+
+      const initBatch = writeBatch(db);
+      initBatch.set(fileDocRef, fileMetadataPayload);
+      for (let i = 0; i < initialChunkCount; i += 1) {
+        const chunkDocId = `chk_${String(i).padStart(4, '0')}`;
+        initBatch.set(doc(db, 'files', fileId, 'chunks', chunkDocId), {
+          ownerId: current.uid,
+          index: i,
+          data: Bytes.fromUint8Array(initialSlices[i]),
+        });
+      }
+
+      try {
+        await initBatch.commit();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, `files/${fileId}`);
+      }
+
+      const uploadedChunkIndices: number[] = [0, 1];
+      let completedBytes = initialSlices.reduce((acc, s) => acc + s.byteLength, 0);
+      options.onProgress(Math.min(totalBytes, completedBytes), Math.max(1, totalBytes));
+
+      const remainingCount = chunkCount - initialChunkCount;
+
+      try {
+        if (remainingCount <= 16) {
+          // Medium files (3–15 MiB): high-concurrency individual chunk writes for smooth progress
+          let nextChunkIndex = initialChunkCount;
+          const workerCount = Math.min(UPLOAD_CHUNK_CONCURRENCY, remainingCount);
+
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (true) {
+                if (options.signal?.aborted) {
+                  throw new DOMException('Upload cancelled', 'AbortError');
+                }
+                const chunkIndex = nextChunkIndex;
+                if (chunkIndex >= chunkCount) break;
+                nextChunkIndex += 1;
+
+                const sliceBytes = await readChunkSlice(chunkIndex);
+                if (options.signal?.aborted) {
+                  throw new DOMException('Upload cancelled', 'AbortError');
+                }
+
+                const chunkDocId = `chk_${String(chunkIndex).padStart(4, '0')}`;
+                await setDoc(doc(db, 'files', fileId, 'chunks', chunkDocId), {
+                  ownerId: current.uid,
+                  index: chunkIndex,
+                  data: Bytes.fromUint8Array(sliceBytes),
+                });
+
+                uploadedChunkIndices.push(chunkIndex);
+                completedBytes += sliceBytes.byteLength;
+                options.onProgress(Math.min(totalBytes, completedBytes), Math.max(1, totalBytes));
+              }
+            })
+          );
+        } else {
+          // Large files (> 15 MiB): 2-chunk writeBatches (1.5 MiB each) across 6 workers = 9 MiB in-flight & 50% fewer commits
+          const batchPairs: Array<[number, number]> = [];
+          for (let i = initialChunkCount; i < chunkCount; i += LARGE_FILE_CHUNK_BATCH_SIZE) {
+            batchPairs.push([i, Math.min(chunkCount, i + LARGE_FILE_CHUNK_BATCH_SIZE)]);
+          }
+
+          let nextPairIdx = 0;
+          const workerCount = Math.min(UPLOAD_BATCH_CONCURRENCY, batchPairs.length);
+
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (true) {
+                if (options.signal?.aborted) {
+                  throw new DOMException('Upload cancelled', 'AbortError');
+                }
+                const pairIdx = nextPairIdx;
+                if (pairIdx >= batchPairs.length) break;
+                nextPairIdx += 1;
+
+                const [startIdx, endIdx] = batchPairs[pairIdx];
+                const indices = Array.from({ length: endIdx - startIdx }, (_, k) => startIdx + k);
+                const slices = await Promise.all(indices.map((idx) => readChunkSlice(idx)));
+
+                if (options.signal?.aborted) {
+                  throw new DOMException('Upload cancelled', 'AbortError');
+                }
+
+                const batch = writeBatch(db);
+                let batchBytes = 0;
+                for (let k = 0; k < indices.length; k += 1) {
+                  const idx = indices[k];
+                  const sliceBytes = slices[k];
+                  batchBytes += sliceBytes.byteLength;
+                  batch.set(doc(db, 'files', fileId, 'chunks', `chk_${String(idx).padStart(4, '0')}`), {
+                    ownerId: current.uid,
+                    index: idx,
+                    data: Bytes.fromUint8Array(sliceBytes),
+                  });
+                }
+
+                await batch.commit();
+                uploadedChunkIndices.push(...indices);
+                completedBytes += batchBytes;
+                options.onProgress(Math.min(totalBytes, completedBytes), Math.max(1, totalBytes));
+              }
+            })
+          );
+        }
+      } catch (err) {
+        for (let i = 0; i < uploadedChunkIndices.length; i += DELETE_BATCH_LIMIT) {
+          const batch = writeBatch(db);
+          const batchSlice = uploadedChunkIndices.slice(i, i + DELETE_BATCH_LIMIT);
+          for (const idx of batchSlice) {
+            batch.delete(doc(db, 'files', fileId, 'chunks', `chk_${String(idx).padStart(4, '0')}`));
+          }
+          await batch.commit().catch(() => undefined);
+        }
+        await deleteDoc(fileDocRef).catch(() => undefined);
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        handleFirestoreError(err, OperationType.CREATE, `files/${fileId}/chunks`);
+      }
     }
 
-    const uploadedChunkIndices: number[] = [];
-    let completedBytes = 0;
-
-    try {
-      let nextChunkIndex = 0;
-      const workerCount = Math.min(UPLOAD_CHUNK_CONCURRENCY, chunkCount);
-
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (true) {
-            if (options.signal?.aborted) {
-              throw new DOMException('Upload cancelled', 'AbortError');
-            }
-            const chunkIndex = nextChunkIndex;
-            if (chunkIndex >= chunkCount) break;
-            nextChunkIndex += 1;
-
-            const start = chunkIndex * FIRESTORE_CHUNK_SIZE_BYTES;
-            const end = Math.min(totalBytes, start + FIRESTORE_CHUNK_SIZE_BYTES);
-            const sliceBuffer = totalBytes === 0 ? new ArrayBuffer(0) : await file.slice(start, end).arrayBuffer();
-            const sliceBytes = new Uint8Array(sliceBuffer);
-            const chunkDocId = `chk_${String(chunkIndex).padStart(4, '0')}`;
-
-            if (options.signal?.aborted) {
-              throw new DOMException('Upload cancelled', 'AbortError');
-            }
-
-            await setDoc(doc(db, 'files', fileId, 'chunks', chunkDocId), {
-              ownerId: current.uid,
-              index: chunkIndex,
-              data: Bytes.fromUint8Array(sliceBytes),
-            });
-
-            uploadedChunkIndices.push(chunkIndex);
-            completedBytes += sliceBytes.byteLength;
-            options.onProgress(Math.min(totalBytes, completedBytes), Math.max(1, totalBytes));
-          }
-        })
-      );
-    } catch (err) {
-      // Roll back uploaded chunks before deleting parent file doc
-      for (let i = 0; i < uploadedChunkIndices.length; i += DELETE_BATCH_LIMIT) {
-        const batch = writeBatch(db);
-        const batchSlice = uploadedChunkIndices.slice(i, i + DELETE_BATCH_LIMIT);
-        for (const idx of batchSlice) {
-          batch.delete(doc(db, 'files', fileId, 'chunks', `chk_${String(idx).padStart(4, '0')}`));
-        }
-        await batch.commit().catch(() => undefined);
-      }
-      await deleteDoc(doc(db, 'files', fileId)).catch(() => undefined);
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      handleFirestoreError(err, OperationType.CREATE, `files/${fileId}/chunks`);
+    // Prime local blob cache so newly uploaded thumbnails/previews render instantly without re-downloading from Firestore
+    if (!blobUrlCache.has(fileId)) {
+      blobUrlCache.set(fileId, URL.createObjectURL(file));
     }
 
     options.onProgress(totalBytes, totalBytes);
@@ -397,15 +567,17 @@ export function triggerDownloadUrl(url: string, filename?: string): void {
 export async function downloadSingleFile(
   storageKey: string,
   fileName: string,
-  mimeType: string
+  mimeType: string,
+  onProgress?: (downloadedBytes: number, totalBytes: number) => void
 ): Promise<void> {
-  const url = await getBlobUrlForFile(storageKey, mimeType);
+  const url = await getBlobUrlForFile(storageKey, mimeType, onProgress);
   triggerDownloadUrl(url, fileName);
 }
 
 export async function downloadZipArchive(
   items: Array<{ storageKey: string; name: string }>,
-  archiveName: string
+  archiveName: string,
+  onProgress?: (completedFiles: number, totalFiles: number) => void
 ): Promise<void> {
   if (items.length === 0) throw new Error('No files selected.');
   if (items.length > MAX_ZIP_FILES) {
@@ -416,11 +588,12 @@ export async function downloadZipArchive(
   const usedNames = new Map<string, number>();
   let totalBytes = 0;
 
-  for (const item of items) {
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
     const bytes = await readFileBytesFromFirestore(item.storageKey);
     totalBytes += bytes.length;
     if (totalBytes > MAX_ZIP_TOTAL_BYTES) {
-      throw new Error('Selected files exceed the 250 MB browser ZIP archive ceiling.');
+      throw new Error('Selected files exceed the 250 MB browser ZIP archive ceiling. Download files individually instead.');
     }
 
     let entryName = sanitizeInputName(item.name, 180);
@@ -430,6 +603,7 @@ export async function downloadZipArchive(
       entryName = `${seenCount + 1}_${entryName}`;
     }
     zipInput[entryName] = bytes;
+    onProgress?.(i + 1, items.length);
   }
 
   const zipped = zipSync(zipInput, { level: 0 });
@@ -440,6 +614,10 @@ export async function downloadZipArchive(
 }
 
 export async function fetchPublicShare(shareToken: string): Promise<PublicSharePayload> {
+  if (!shareToken || !/^[a-zA-Z0-9_-]{1,128}$/.test(shareToken)) {
+    throw new Error('Invalid share link.');
+  }
+
   let snap;
   try {
     snap = await getDoc(doc(db, 'shares', shareToken));
@@ -453,7 +631,7 @@ export async function fetchPublicShare(shareToken: string): Promise<PublicShareP
 
   const data = snap.data() as Record<string, unknown>;
   if (!data.enabled) {
-    throw new Error('This share link is currently disabled.');
+    throw new Error('This share link is currently disabled by its owner.');
   }
   const expiresAt = String(data.expiresAt || '');
   if (expiresAt && !Number.isNaN(Date.parse(expiresAt)) && Date.parse(expiresAt) < Date.now()) {
@@ -478,6 +656,7 @@ export async function fetchPublicShare(shareToken: string): Promise<PublicShareP
     title: String(data.title || 'Shared Files'),
     permission: data.permission === 'view' ? 'view' : 'download',
     expiresAt,
+    createdAt: toIsoString(data.createdAt),
     updatedAt: toIsoString(data.updatedAt),
     items,
   };

@@ -87,7 +87,7 @@ export function SharedView({
                         {share.title}
                       </h3>
                       <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                        {statusText} · {share.resourceType} ·{' '}
+                        {statusText} · {share.resourceIds.length} file{share.resourceIds.length === 1 ? '' : 's'} ·{' '}
                         {share.permission === 'download' ? 'View & Download' : 'View Only'}
                       </p>
                       <p className="mt-0.5 text-xs text-slate-400 dark:text-slate-500 font-mono tabular-nums">
@@ -119,7 +119,7 @@ export function SharedView({
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    Open Link
+                    Open Page
                   </a>
                   <div className="flex items-center gap-1.5">
                     <button
