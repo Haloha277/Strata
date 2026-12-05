@@ -176,7 +176,7 @@ export default function App() {
 
   const pushToast = useCallback((type: ToastMessage['type'], title: string, description?: string) => {
     const id = generateId('tst');
-    setToasts((prev) => [...prev, { id, type, title, description }]);
+    setToasts((prev) => [...prev.slice(-3), { id, type, title, description }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4200);
@@ -195,7 +195,18 @@ export default function App() {
 
   // Apply light/dark theme to <html>
   useEffect(() => {
-    const mode = profile?.theme || 'system';
+    let savedGuestTheme: ThemeMode | null = null;
+    if (!profile) {
+      try {
+        const stored = localStorage.getItem('sv_auth_theme');
+        if (stored === 'light' || stored === 'dark' || stored === 'system') {
+          savedGuestTheme = stored;
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    const mode = profile?.theme || savedGuestTheme || 'system';
     const root = document.documentElement;
     const apply = () => {
       const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -208,7 +219,7 @@ export default function App() {
       mql.addEventListener('change', apply);
       return () => mql.removeEventListener('change', apply);
     }
-  }, [profile?.theme]);
+  }, [profile]);
 
   const refreshVaultState = useCallback(async () => {
     try {

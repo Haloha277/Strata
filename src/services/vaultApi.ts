@@ -161,7 +161,15 @@ function mapShareDoc(shareToken: string, data: Record<string, unknown>): ShareLi
 // AUTHENTICATION & SESSION (FIREBASE AUTH + PERSISTENCE)
 // =========================================================================
 
-export async function ensureUserProfile(firebaseUser: User): Promise<UserProfile> {
+export interface SignupProfileOverrides {
+  displayName?: string;
+  username?: string;
+}
+
+export async function ensureUserProfile(
+  firebaseUser: User,
+  overrides?: SignupProfileOverrides
+): Promise<UserProfile> {
   const userRef = doc(db, 'users', firebaseUser.uid);
   const publicRef = doc(db, 'publicProfiles', firebaseUser.uid);
 
@@ -177,9 +185,20 @@ export async function ensureUserProfile(firebaseUser: User): Promise<UserProfile
   }
 
   const displayName = sanitizeDisplayName(
-    firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Vault User'
+    overrides?.displayName?.trim() ||
+      firebaseUser.displayName ||
+      firebaseUser.email?.split('@')[0] ||
+      'Vault User'
   );
-  const username = normalizeUsername(displayName, firebaseUser.uid);
+  const requestedHandle = overrides?.username
+    ?.trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 40);
+  const username =
+    requestedHandle && requestedHandle.length >= 2
+      ? requestedHandle
+      : normalizeUsername(displayName, firebaseUser.uid);
   const photoURL = (firebaseUser.photoURL || '').slice(0, 1024);
   const email = (firebaseUser.email || '').slice(0, 254);
 
@@ -237,13 +256,15 @@ export async function ensureUserProfile(firebaseUser: User): Promise<UserProfile
   };
 }
 
-export async function signInWithGoogleFirebase(): Promise<{ user: UserProfile; quota?: GlobalQuotaInfo }> {
+export async function signInWithGoogleFirebase(
+  overrides?: SignupProfileOverrides
+): Promise<{ user: UserProfile; quota?: GlobalQuotaInfo }> {
   try {
     const credential = await signInWithPopup(auth, googleProvider);
     if (!credential.user.emailVerified) {
       throw new Error('A verified Google email address is required to access StrataVault.');
     }
-    const profile = await ensureUserProfile(credential.user);
+    const profile = await ensureUserProfile(credential.user, overrides);
     return {
       user: profile,
       quota: {
@@ -1011,6 +1032,44 @@ async function getActiveFallbackSharesMap(
   return map;
 }
 
+async function syncSharedFileToken(file: FileRecord, shareToken: string): Promise<void> {
+  const fileRef = doc(db, 'files', file.id);
+  const nextShared = Boolean(shareToken);
+
+  try {
+    await updateDoc(fileRef, {
+      isShared: nextShared,
+      shareToken,
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  } catch {
+    // Fallback: backfill any legacy missing schema fields required by Firestore validation rules
+    const snap = await getDoc(fileRef);
+    if (!snap.exists()) return;
+    const raw = snap.data() as Record<string, unknown>;
+    await updateDoc(fileRef, {
+      folderId: String(raw.folderId || file.folderId || 'root'),
+      name: String(raw.name || file.name || 'file').slice(0, 255),
+      extension: String(raw.extension ?? file.extension ?? '').slice(0, 32),
+      category: (raw.category as FileCategory) || file.category || 'other',
+      isFavorite: Boolean(raw.isFavorite ?? file.isFavorite),
+      isShared: nextShared,
+      shareToken,
+      description: String(raw.description ?? file.description ?? '').slice(0, 2000),
+      publicationStatus: (raw.publicationStatus as PublicationStatus) || file.publicationStatus || 'private',
+      passwordProtected: Boolean(raw.passwordProtected ?? file.passwordProtected),
+      allowDownload: Boolean(raw.allowDownload ?? file.allowDownload ?? true),
+      publishedAt: String(raw.publishedAt ?? file.publishedAt ?? '').slice(0, 64),
+      publisherDisplayName: String(raw.publisherDisplayName ?? '').slice(0, 100),
+      publisherUsername: String(raw.publisherUsername ?? '').slice(0, 40),
+      publisherPhotoURL: String(raw.publisherPhotoURL ?? '').slice(0, 1024),
+      lastAccessedAt: String(raw.lastAccessedAt || file.lastAccessedAt || new Date().toISOString()).slice(0, 64),
+      updatedAt: serverTimestamp(),
+    });
+  }
+}
+
 export async function createOrUpdateShareLink(params: {
   ownerId: string;
   existingToken?: string;
@@ -1037,21 +1096,38 @@ export async function createOrUpdateShareLink(params: {
   const cleanTitle = sanitizeInputName(params.title || 'Shared Files', 255) || 'Shared Files';
 
   const shareRef = doc(db, 'shares', shareToken);
-  const existing = await getDoc(shareRef);
 
   try {
-    if (existing.exists()) {
-      await updateDoc(shareRef, {
-        resourceType: params.resourceType,
-        resourceId: params.resourceId,
-        resourceIds,
-        items,
-        title: cleanTitle,
-        permission: params.permission,
-        enabled: params.enabled,
-        expiresAt: params.expiresAt || '',
-        updatedAt: serverTimestamp(),
-      });
+    if (params.existingToken) {
+      const existing = await getDoc(shareRef);
+      if (existing.exists()) {
+        await updateDoc(shareRef, {
+          resourceType: params.resourceType,
+          resourceId: params.resourceId,
+          resourceIds,
+          items,
+          title: cleanTitle,
+          permission: params.permission,
+          enabled: params.enabled,
+          expiresAt: params.expiresAt || '',
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(shareRef, {
+          shareToken,
+          ownerId: params.ownerId,
+          resourceType: params.resourceType,
+          resourceId: params.resourceId,
+          resourceIds,
+          items,
+          title: cleanTitle,
+          permission: params.permission,
+          enabled: params.enabled,
+          expiresAt: params.expiresAt || '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
     } else {
       await setDoc(shareRef, {
         shareToken,
@@ -1076,27 +1152,31 @@ export async function createOrUpdateShareLink(params: {
     ? null
     : await getActiveFallbackSharesMap(params.ownerId, shareToken);
 
-  const updates: Promise<unknown>[] = [];
   if (params.resourceType === 'folder' && params.resourceId) {
-    updates.push(
-      updateDoc(doc(db, 'folders', params.resourceId), {
-        isShared: params.enabled,
-        shareToken: params.enabled ? shareToken : '',
-        updatedAt: serverTimestamp(),
-      }).catch(() => undefined)
-    );
+    await updateDoc(doc(db, 'folders', params.resourceId), {
+      isShared: params.enabled,
+      shareToken: params.enabled ? shareToken : '',
+      updatedAt: serverTimestamp(),
+    }).catch(() => undefined);
   }
-  for (const f of boundedFiles) {
-    const nextToken = params.enabled ? shareToken : fallbackMap?.get(f.id) || '';
-    updates.push(
-      updateDoc(doc(db, 'files', f.id), {
-        isShared: Boolean(nextToken),
-        shareToken: nextToken,
-        updatedAt: serverTimestamp(),
-      }).catch(() => undefined)
-    );
+
+  const fileSyncResults = await Promise.allSettled(
+    boundedFiles.map((f) => {
+      const nextToken = params.enabled ? shareToken : fallbackMap?.get(f.id) || '';
+      return syncSharedFileToken(f, nextToken);
+    })
+  );
+
+  if (params.enabled) {
+    const failed = fileSyncResults.find((r) => r.status === 'rejected');
+    if (failed && failed.status === 'rejected') {
+      throw new Error(
+        failed.reason instanceof Error
+          ? failed.reason.message
+          : 'Could not enable public share access for one or more files.'
+      );
+    }
   }
-  await Promise.all(updates);
 
   return shareToken;
 }

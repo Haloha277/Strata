@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
+  AlertCircle,
   Calendar,
   Check,
   Copy,
@@ -9,6 +10,7 @@ import {
   Lock,
   Mail,
   MessageCircle,
+  RefreshCw,
   Send,
   Share2,
   Trash2,
@@ -41,6 +43,20 @@ function toLocalDatetimeInputValue(iso: string): string {
   )}:${pad(date.getMinutes())}`;
 }
 
+function extractFriendlyError(err: unknown, fallback: string): string {
+  if (!(err instanceof Error)) return fallback;
+  const raw = err.message || fallback;
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (parsed.error) return parsed.error;
+    } catch {
+      // ignore JSON parse failure
+    }
+  }
+  return raw;
+}
+
 export function ShareModal({
   ownerId,
   resourceType,
@@ -64,7 +80,23 @@ export function ShareModal({
   const [shareToken, setShareToken] = useState(existingShare?.shareToken || '');
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [provisionError, setProvisionError] = useState<string | null>(null);
+
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const onProvisionedRef = useRef(onProvisioned);
+  onProvisionedRef.current = onProvisioned;
+
   const autoProvisionPromiseRef = useRef<Promise<string> | null>(null);
+  const hasAttemptedAutoProvisionRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const computeExpiresAt = (): string => {
     if (expiryMode === 'never') return '';
@@ -79,42 +111,48 @@ export function ShareModal({
     return '';
   };
 
-  useEffect(() => {
-    // Automatically provision an active link once if opening share modal for an unshared resource
-    if (!existingShare && files.length > 0 && !shareToken) {
-      let active = true;
-      setSaving(true);
-      if (!autoProvisionPromiseRef.current) {
-        autoProvisionPromiseRef.current = createOrUpdateShareLink({
-          ownerId,
-          resourceType,
-          resourceId,
-          title,
-          permission: 'download',
-          enabled: true,
-          expiresAt: '',
-          files,
-        });
-      }
-      void autoProvisionPromiseRef.current
-        .then((token) => {
-          if (active) {
-            setShareToken(token);
-            onProvisioned?.();
-          }
-        })
-        .catch((err) => {
-          autoProvisionPromiseRef.current = null;
-          if (active) onError(err instanceof Error ? err.message : 'Could not create share link.');
-        })
-        .finally(() => {
-          if (active) setSaving(false);
-        });
-      return () => {
-        active = false;
-      };
+  const runProvision = useCallback(() => {
+    if (files.length === 0) return;
+    setSaving(true);
+    setProvisionError(null);
+    if (!autoProvisionPromiseRef.current) {
+      autoProvisionPromiseRef.current = createOrUpdateShareLink({
+        ownerId,
+        resourceType,
+        resourceId,
+        title,
+        permission: 'download',
+        enabled: true,
+        expiresAt: '',
+        files,
+      });
     }
-  }, [existingShare, files, ownerId, resourceType, resourceId, title, shareToken, onError, onProvisioned]);
+    void autoProvisionPromiseRef.current
+      .then((token) => {
+        if (!mountedRef.current) return;
+        setShareToken(token);
+        setProvisionError(null);
+        onProvisionedRef.current?.();
+      })
+      .catch((err) => {
+        autoProvisionPromiseRef.current = null;
+        if (!mountedRef.current) return;
+        const msg = extractFriendlyError(err, 'Could not create share link.');
+        setProvisionError(msg);
+        onErrorRef.current(msg);
+      })
+      .finally(() => {
+        if (mountedRef.current) setSaving(false);
+      });
+  }, [files, ownerId, resourceId, resourceType, title]);
+
+  useEffect(() => {
+    // Automatically provision an active link once when opening share modal for an unshared resource
+    if (!existingShare && files.length > 0 && !shareToken && !hasAttemptedAutoProvisionRef.current) {
+      hasAttemptedAutoProvisionRef.current = true;
+      runProvision();
+    }
+  }, [existingShare, files.length, shareToken, runProvision]);
 
   const publicUrl = shareToken ? getShareUrl(shareToken) : '';
 
@@ -124,6 +162,7 @@ export function ShareModal({
     if (!shareToken || files.length === 0) return;
 
     setSaving(true);
+    setProvisionError(null);
     try {
       const token = await createOrUpdateShareLink({
         ownerId,
@@ -143,7 +182,7 @@ export function ShareModal({
       );
     } catch (err) {
       setEnabled(!nextEnabled);
-      onError(err instanceof Error ? err.message : 'Failed to update share status.');
+      onError(extractFriendlyError(err, 'Failed to update share status.'));
     } finally {
       setSaving(false);
     }
@@ -155,6 +194,7 @@ export function ShareModal({
       return;
     }
     setSaving(true);
+    setProvisionError(null);
     try {
       const token = await createOrUpdateShareLink({
         ownerId,
@@ -170,7 +210,7 @@ export function ShareModal({
       setShareToken(token);
       onSuccess('Share settings saved', getShareUrl(token));
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Failed to update share settings.');
+      onError(extractFriendlyError(err, 'Failed to update share settings.'));
     } finally {
       setSaving(false);
     }
@@ -290,6 +330,24 @@ export function ShareModal({
             </div>
           ) : (
             <>
+              {provisionError && (
+                <div className="flex items-start justify-between gap-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-3.5 text-xs text-red-700 dark:text-red-300">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span className="break-words">{provisionError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={runProvision}
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-600 hover:bg-red-700 text-white px-2.5 py-1.5 font-medium shrink-0 disabled:opacity-60"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    Retry
+                  </button>
+                </div>
+              )}
+
               {/* Public Access Toggle */}
               <div className="flex items-center justify-between gap-4 rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-slate-50/70 dark:bg-slate-900/50">
                 <div className="flex items-center gap-3 min-w-0">

@@ -279,6 +279,7 @@ service cloud.firestore {
     // 4. Files + Chunk Subcollection
     match /files/{fileId} {
       allow get: if isValidId(fileId) && (
+        resource == null ||
         existing().publicationStatus == 'public' ||
         existing().publicationStatus == 'unlisted' ||
         (existing().shareToken != '' &&
@@ -388,7 +389,7 @@ service cloud.firestore {
 
     // 6. Share Links
     match /shares/{shareToken} {
-      allow get: if isValidId(shareToken) && (existing().enabled == true || (isSignedIn() && existing().ownerId == request.auth.uid));
+      allow get: if isValidId(shareToken) && (resource == null || existing().enabled == true || (isSignedIn() && existing().ownerId == request.auth.uid));
       allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
       allow create: if isVerifiedUser() &&
         isValidId(shareToken) &&
