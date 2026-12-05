@@ -150,6 +150,14 @@ export function getShareUrl(shareToken: string): string {
   return `${window.location.origin}/s/${shareToken}`;
 }
 
+export function getFileInfoUrl(id: string): string {
+  return `${window.location.origin}/file/${encodeURIComponent(id)}`;
+}
+
+export function getDirectDownloadUrl(id: string): string {
+  return `${window.location.origin}/download/${encodeURIComponent(id)}`;
+}
+
 export function getPublicFileUrl(fileId: string): string {
   return `${window.location.origin}/f/${fileId}`;
 }

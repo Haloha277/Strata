@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
 import {
   AlertCircle,
+  ArrowDownToLine,
   Check,
   Cloud,
   Copy,
@@ -9,6 +11,7 @@ import {
   FileArchive,
   FolderOpen,
   Lock,
+  QrCode,
   RefreshCw,
   Search,
 } from 'lucide-react';
@@ -16,16 +19,23 @@ import {
   formatBytes,
   formatCategoryLabel,
   formatFullDate,
+  getDirectDownloadUrl,
   getPreviewKind,
+  getPublicFileUrl,
   getShareUrl,
 } from '../lib/fileUtils';
-import { downloadSingleFile, downloadZipArchive, fetchPublicShare } from '../services/storageApi';
+import {
+  downloadSingleFile,
+  downloadZipArchive,
+  fetchPublicResourceForDownload,
+} from '../services/storageApi';
 import type { FileRecord, PublicSharePayload } from '../types/storage';
 import { FilePreviewModal } from './FilePreviewModal';
 import { FileThumbnail } from './FileThumbnail';
 
 interface PublicShareViewProps {
   shareToken: string;
+  autoDownload?: boolean;
   onGoHome: () => void;
 }
 
@@ -40,12 +50,18 @@ interface ActiveZipDownload {
   totalFiles: number;
 }
 
-export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) {
-  const [payload, setPayload] = useState<PublicSharePayload | null>(null);
+export function PublicShareView({
+  shareToken,
+  autoDownload = false,
+  onGoHome,
+}: PublicShareViewProps) {
+  const [payload, setPayload] = useState<(PublicSharePayload & { requiresPassword?: boolean }) | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedDirectUrl, setCopiedDirectUrl] = useState(false);
+  const [showFolderQr, setShowFolderQr] = useState(false);
   const [fileQuery, setFileQuery] = useState('');
 
   const [activeDownload, setActiveDownload] = useState<ActiveFileDownload | null>(null);
@@ -55,18 +71,36 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
   const [zipProgress, setZipProgress] = useState<ActiveZipDownload | null>(null);
   const [zipCompleted, setZipCompleted] = useState(false);
 
-  const loadShare = () => {
+  const autoDownloadTriggeredRef = useRef(false);
+
+  const loadShare = useCallback(() => {
     let active = true;
     setLoading(true);
     setError(null);
     setDownloadError(null);
 
-    void fetchPublicShare(shareToken)
+    void fetchPublicResourceForDownload(shareToken)
       .then((data) => {
         if (active) setPayload(data);
       })
       .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Unable to load shared files.');
+        if (active) {
+          let message = 'Unable to load shared files.';
+          if (err instanceof Error) {
+            const raw = err.message;
+            if (raw.startsWith('{')) {
+              try {
+                const parsed = JSON.parse(raw) as { error?: string };
+                message = parsed.error || message;
+              } catch {
+                message = raw;
+              }
+            } else {
+              message = raw;
+            }
+          }
+          setError(message);
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -75,11 +109,12 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
     return () => {
       active = false;
     };
-  };
+  }, [shareToken]);
 
   useEffect(() => {
+    autoDownloadTriggeredRef.current = false;
     return loadShare();
-  }, [shareToken]);
+  }, [loadShare]);
 
   useEffect(() => {
     if (!payload) return;
@@ -126,6 +161,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
   );
 
   const shareUrl = getShareUrl(shareToken);
+  const directDownloadUrl = getDirectDownloadUrl(shareToken);
 
   const handleCopyLink = async () => {
     try {
@@ -137,44 +173,81 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
     }
   };
 
-  const handleDownloadFile = async (
-    fileId: string,
-    storageKey: string,
-    name: string,
-    expectedSize: number,
-    mimeType = 'application/octet-stream'
-  ) => {
-    if (activeDownload || zipProgress) return;
-    setDownloadError(null);
-    setActiveDownload({
-      fileId,
-      downloadedBytes: 0,
-      totalBytes: Math.max(1, expectedSize),
-    });
-
+  const handleCopyDirectUrl = async () => {
     try {
-      await downloadSingleFile(storageKey || fileId, name, mimeType, (downloadedBytes, totalBytes) => {
-        setActiveDownload({
-          fileId,
-          downloadedBytes,
-          totalBytes: Math.max(1, totalBytes || expectedSize),
-        });
-      });
-      setDownloadedIds((prev) => {
-        const next = new Set(prev);
-        next.add(fileId);
-        return next;
-      });
-    } catch (err) {
-      setDownloadError(
-        err instanceof Error
-          ? err.message
-          : `Failed to download "${name}". Please check your connection and try again.`
-      );
-    } finally {
-      setActiveDownload(null);
+      await navigator.clipboard.writeText(directDownloadUrl);
+      setCopiedDirectUrl(true);
+      setTimeout(() => setCopiedDirectUrl(false), 1800);
+    } catch {
+      setDownloadError('Could not copy direct download link automatically.');
     }
   };
+
+  const handleDownloadFile = useCallback(
+    async (
+      fileId: string,
+      storageKey: string,
+      name: string,
+      expectedSize: number,
+      mimeType = 'application/octet-stream'
+    ) => {
+      if (activeDownload || zipProgress) return;
+      setDownloadError(null);
+      setActiveDownload({
+        fileId,
+        downloadedBytes: 0,
+        totalBytes: Math.max(1, expectedSize),
+      });
+
+      try {
+        await downloadSingleFile(storageKey || fileId, name, mimeType, (downloadedBytes, totalBytes) => {
+          setActiveDownload({
+            fileId,
+            downloadedBytes,
+            totalBytes: Math.max(1, totalBytes || expectedSize),
+          });
+        });
+        setDownloadedIds((prev) => {
+          const next = new Set(prev);
+          next.add(fileId);
+          return next;
+        });
+      } catch (err) {
+        setDownloadError(
+          err instanceof Error
+            ? err.message
+            : `Failed to download "${name}". Please check your connection and try again.`
+        );
+      } finally {
+        setActiveDownload(null);
+      }
+    },
+    [activeDownload, zipProgress]
+  );
+
+  // Trigger instant automatic download when opened via /download/:id for unlocked single files
+  useEffect(() => {
+    if (
+      autoDownload &&
+      !autoDownloadTriggeredRef.current &&
+      !loading &&
+      !error &&
+      payload &&
+      !payload.requiresPassword &&
+      payload.permission === 'download' &&
+      mappedFiles.length === 1
+    ) {
+      autoDownloadTriggeredRef.current = true;
+      const target = mappedFiles[0];
+      void handleDownloadFile(
+        target.id,
+        target.storageKey,
+        target.name,
+        target.size,
+        target.mimeType
+      );
+    }
+  }, [autoDownload, loading, error, payload, mappedFiles, handleDownloadFile]);
 
   const handleDownloadZip = async () => {
     if (!payload || activeDownload || zipProgress || payload.items.length === 0) return;
@@ -219,58 +292,57 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
     : 0;
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-[#090D16] text-slate-900 dark:text-slate-100">
-      {/* Focused Download Header */}
-      <header className="border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-4 sm:px-8 h-16 flex items-center">
+    <div className="dark min-h-screen flex flex-col bg-[#090D16] text-slate-100 selection:bg-blue-600/30">
+      {/* Focused Public Download Header */}
+      <header className="border-b border-slate-800 bg-[#111827]/95 backdrop-blur-md px-4 sm:px-8 h-16 flex items-center">
         <div className="max-w-4xl w-full mx-auto flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={onGoHome}
+            className="flex items-center gap-2.5 whitespace-nowrap shrink-0 text-left"
+          >
             <div className="h-9 w-9 rounded-xl bg-blue-600 flex items-center justify-center shrink-0">
               <Cloud className="h-4.5 w-4.5 text-white" />
             </div>
-            <div className="min-w-0">
-              <span className="font-display text-base sm:text-lg font-bold tracking-tight block leading-none">
-                StrataVault
-              </span>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400 block mt-0.5">
-                Shared File Download
-              </span>
-            </div>
-          </div>
+            <span className="font-display text-lg font-bold tracking-tight text-white">
+              StrataVault
+            </span>
+          </button>
 
           <button
             type="button"
             onClick={onGoHome}
-            className="min-h-[44px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+            className="min-h-[44px] inline-flex items-center justify-center rounded-xl border border-slate-700 bg-slate-900/70 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
           >
-            Open My Vault
+            Open Dashboard
           </button>
         </div>
       </header>
 
       <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-8 py-8 sm:py-12">
         {loading && (
-          <div className="max-w-2xl mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-12 text-center">
-            <div className="mx-auto h-8 w-8 rounded-full border-2 border-blue-600 border-t-transparent animate-spin" />
-            <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
-              Preparing download page...
+          <div className="max-w-2xl mx-auto rounded-2xl border border-slate-800 bg-[#111827] p-12 text-center">
+            <div className="mx-auto h-8 w-8 rounded-full border-2 border-blue-500 border-t-transparent animate-spin" />
+            <p className="mt-3 text-sm text-slate-400">
+              {autoDownload ? 'Preparing file for download...' : 'Loading file download page...'}
             </p>
           </div>
         )}
 
         {!loading && error && (
-          <div className="max-w-md mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-8 text-center">
-            <div className="mx-auto mb-4 h-12 w-12 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-center">
+          <div className="max-w-md mx-auto rounded-2xl border border-slate-800 bg-[#111827] p-8 text-center">
+            <div className="mx-auto mb-4 h-12 w-12 rounded-xl bg-red-950/50 border border-red-900/50 text-red-400 flex items-center justify-center">
               <AlertCircle className="h-6 w-6" />
             </div>
-            <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+            <h1 className="font-display text-lg font-bold text-white">
               Download Link Unavailable
             </h1>
-            <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">{error}</p>
+            <p className="mt-2 text-sm text-slate-400 leading-relaxed">{error}</p>
             <div className="mt-6 flex items-center justify-center gap-3">
               <button
                 type="button"
                 onClick={loadShare}
-                className="min-h-[44px] inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                className="min-h-[44px] inline-flex items-center gap-2 rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 Try Again
@@ -280,51 +352,67 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                 onClick={onGoHome}
                 className="min-h-[44px] inline-flex items-center rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-5 py-2 text-xs font-medium transition-colors"
               >
-                Go to StrataVault
+                Open Dashboard
               </button>
             </div>
           </div>
         )}
 
-        {!loading && !error && payload && mappedFiles.length === 0 && (
-          <div className="max-w-md mx-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-8 text-center">
-            <div className="mx-auto mb-4 h-12 w-12 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center">
+        {!loading && !error && payload?.requiresPassword && singleFile && (
+          <div className="max-w-md mx-auto rounded-2xl border border-slate-800 bg-[#111827] p-8 text-center">
+            <div className="mx-auto mb-4 h-12 w-12 rounded-xl bg-amber-950/50 border border-amber-900/50 text-amber-400 flex items-center justify-center">
+              <Lock className="h-6 w-6" />
+            </div>
+            <h1 className="font-display text-lg font-bold text-white">Password Protected File</h1>
+            <p className="mt-2 text-sm text-slate-400 leading-relaxed">
+              “{singleFile.name}” requires a password before it can be previewed or downloaded.
+            </p>
+            <a
+              href={getPublicFileUrl(singleFile.id)}
+              className="mt-6 min-h-[46px] inline-flex items-center justify-center rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 text-sm font-medium transition-colors"
+            >
+              Unlock &amp; Download
+            </a>
+          </div>
+        )}
+
+        {!loading && !error && payload && !payload.requiresPassword && mappedFiles.length === 0 && (
+          <div className="max-w-md mx-auto rounded-2xl border border-slate-800 bg-[#111827] p-8 text-center">
+            <div className="mx-auto mb-4 h-12 w-12 rounded-xl bg-slate-800 text-slate-400 flex items-center justify-center">
               <FolderOpen className="h-6 w-6" />
             </div>
-            <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-              No Files Available
-            </h1>
-            <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
+            <h1 className="font-display text-lg font-bold text-white">No Files Available</h1>
+            <p className="mt-2 text-sm text-slate-400">
               The files in “{payload.title}” were removed by the owner.
             </p>
           </div>
         )}
 
-        {/* SINGLE-FILE MEDIAFIRE-STYLE DEDICATED DOWNLOAD PAGE */}
-        {!loading && !error && payload && singleFile && (
+        {/* SINGLE-FILE MEDIAFIRE-STYLE PREMIUM DARK DOWNLOAD PAGE */}
+        {!loading && !error && payload && !payload.requiresPassword && singleFile && (
           <div className="max-w-3xl mx-auto space-y-5">
-            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
-              {/* File Header Identity */}
+            <section className="rounded-2xl border border-slate-800 bg-[#111827] overflow-hidden">
+              {/* File Identity Header */}
               <div className="p-6 sm:p-8 flex flex-col sm:flex-row sm:items-center gap-5">
                 <div className="w-full sm:w-28 shrink-0">
                   <FileThumbnail file={singleFile} size="md" publicShareToken={shareToken} />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100 break-words">
+                  <h1 className="font-display text-xl sm:text-2xl font-bold text-white break-words text-balance">
                     {singleFile.name}
                   </h1>
-                  <p className="mt-2 text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums">
+                  <p className="mt-2 text-xs sm:text-sm text-slate-400 tabular-nums">
                     {formatBytes(singleFile.size)}
                     {singleFile.extension ? ` · ${singleFile.extension.toUpperCase()}` : ''} ·{' '}
-                    {formatCategoryLabel(singleFile.category)} ·{' '}
-                    {payload.permission === 'download' ? 'Direct Download' : 'View Only'}
+                    {formatCategoryLabel(singleFile.category)} · Uploaded{' '}
+                    {formatFullDate(payload.createdAt || payload.updatedAt)}
                   </p>
                 </div>
               </div>
 
               {/* Dominant MediaFire-Style Download Bar */}
               <div className="px-6 sm:px-8 pb-6 sm:pb-8">
-                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/60 p-4 sm:p-5 space-y-3">
+                <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 sm:p-5 space-y-3">
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                     {payload.permission === 'download' ? (
                       <button
@@ -339,7 +427,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                             singleFile.mimeType
                           )
                         }
-                        className="min-h-[50px] flex-1 inline-flex items-center justify-center gap-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-6 py-3 text-sm sm:text-base font-semibold transition-colors disabled:opacity-75"
+                        className="min-h-[52px] flex-1 inline-flex items-center justify-center gap-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white px-6 py-3 text-sm sm:text-base font-semibold transition-colors disabled:opacity-75"
                       >
                         {activeDownload?.fileId === singleFile.id ? (
                           <>
@@ -350,7 +438,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                           <>
                             <Check className="h-5 w-5" />
                             <span className="tabular-nums">
-                              Downloaded ({formatBytes(singleFile.size)})
+                              Download Again ({formatBytes(singleFile.size)})
                             </span>
                           </>
                         ) : (
@@ -363,7 +451,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                         )}
                       </button>
                     ) : (
-                      <div className="min-h-[50px] flex-1 inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-3 text-sm font-medium text-slate-600 dark:text-slate-300">
+                      <div className="min-h-[52px] flex-1 inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-sm font-medium text-slate-300">
                         <Lock className="h-4 w-4 shrink-0" />
                         Downloads disabled by owner
                       </div>
@@ -374,7 +462,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                         <button
                           type="button"
                           onClick={() => setPreviewIndex(0)}
-                          className="min-h-[50px] flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                          className="min-h-[52px] flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-[#111827] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-800 transition-colors"
                         >
                           <Eye className="h-4 w-4" />
                           Preview
@@ -383,10 +471,10 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                       <button
                         type="button"
                         onClick={handleCopyLink}
-                        className="min-h-[50px] flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                        className="min-h-[52px] flex-1 sm:flex-initial inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-[#111827] px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-800 transition-colors"
                       >
                         {copiedLink ? (
-                          <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                          <Check className="h-4 w-4 text-emerald-400" />
                         ) : (
                           <Copy className="h-4 w-4" />
                         )}
@@ -397,16 +485,16 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
 
                   {activeDownload?.fileId === singleFile.id && (
                     <div>
-                      <div className="flex items-center justify-between text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums mb-1.5">
+                      <div className="flex items-center justify-between text-xs font-mono text-slate-400 tabular-nums mb-1.5">
                         <span>
                           {formatBytes(activeDownload.downloadedBytes)} /{' '}
                           {formatBytes(activeDownload.totalBytes)}
                         </span>
                         <span>{singleFilePct}%</span>
                       </div>
-                      <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
                         <div
-                          className="h-full w-full bg-blue-600 origin-left transition-transform duration-150"
+                          className="h-full w-full bg-blue-500 origin-left transition-transform duration-150"
                           style={{
                             transform: `scaleX(${Math.max(
                               0.03,
@@ -419,7 +507,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                   )}
 
                   {downloadError && (
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-xs text-red-700 dark:text-red-300">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-red-900/60 bg-red-950/40 px-4 py-3 text-xs text-red-300">
                       <span className="flex items-center gap-2">
                         <AlertCircle className="h-4 w-4 shrink-0" />
                         {downloadError}
@@ -446,56 +534,97 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                 </div>
               </div>
 
-              {/* Hairline File Specification Table */}
-              <div className="border-t border-slate-100 dark:border-slate-800 px-6 sm:px-8 py-5">
-                <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-3 text-xs">
-                  <div className="flex items-center justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
-                    <dt className="text-slate-500 dark:text-slate-400">File size</dt>
-                    <dd className="font-mono font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+              {/* Hairline File Details + Scannable Mobile QR Code */}
+              <div className="border-t border-slate-800 px-6 sm:px-8 py-6 grid grid-cols-1 md:grid-cols-12 gap-6 items-center">
+                <dl className="md:col-span-8 grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-3 text-xs">
+                  <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800/80">
+                    <dt className="text-slate-400">Original filename</dt>
+                    <dd className="font-medium text-slate-100 truncate max-w-[180px]" title={singleFile.name}>
+                      {singleFile.name}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800/80">
+                    <dt className="text-slate-400">File size</dt>
+                    <dd className="font-mono font-medium text-slate-100 tabular-nums">
                       {formatBytes(singleFile.size)}
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
-                    <dt className="text-slate-500 dark:text-slate-400">Format</dt>
-                    <dd className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate max-w-[200px]">
+                  <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800/80">
+                    <dt className="text-slate-400">File type</dt>
+                    <dd className="font-mono font-medium text-slate-100 truncate max-w-[180px]">
                       {singleFile.mimeType}
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
-                    <dt className="text-slate-500 dark:text-slate-400">Shared on</dt>
-                    <dd className="font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+                  <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800/80">
+                    <dt className="text-slate-400">Upload date</dt>
+                    <dd className="font-medium text-slate-100 tabular-nums">
                       {formatFullDate(payload.createdAt || payload.updatedAt)}
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between gap-3 py-1 border-b border-slate-100 dark:border-slate-800/70">
-                    <dt className="text-slate-500 dark:text-slate-400">Expiration</dt>
-                    <dd className="font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+                  <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800/80">
+                    <dt className="text-slate-400">Access</dt>
+                    <dd className="font-medium text-slate-100">
+                      {payload.permission === 'download' ? 'View & Download' : 'View Only'}
+                    </dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800/80">
+                    <dt className="text-slate-400">Expiration</dt>
+                    <dd className="font-medium text-slate-100 tabular-nums">
                       {payload.expiresAt ? formatFullDate(payload.expiresAt) : 'Never expires'}
                     </dd>
                   </div>
+
+                  {payload.permission === 'download' && (
+                    <div className="sm:col-span-2 flex items-center justify-between gap-3 pt-1">
+                      <span className="text-slate-400">Direct download link</span>
+                      <button
+                        type="button"
+                        onClick={handleCopyDirectUrl}
+                        className="inline-flex items-center gap-1.5 font-mono text-[11px] text-blue-400 hover:text-blue-300 transition-colors"
+                      >
+                        <ArrowDownToLine className="h-3.5 w-3.5" />
+                        {copiedDirectUrl ? 'Direct URL copied' : 'Copy /download link'}
+                      </button>
+                    </div>
+                  )}
                 </dl>
+
+                {/* Scannable QR Code for Phone Downloads */}
+                <div className="md:col-span-4 flex flex-col items-center justify-center rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-center">
+                  <div className="rounded-xl bg-white p-2.5">
+                    <QRCodeSVG
+                      value={shareUrl}
+                      size={104}
+                      bgColor="#ffffff"
+                      fgColor="#090d16"
+                      level="M"
+                    />
+                  </div>
+                  <span className="mt-2.5 text-xs font-medium text-slate-300">
+                    Scan to open on phone
+                  </span>
+                </div>
               </div>
             </section>
           </div>
         )}
 
-        {/* MULTI-FILE / FOLDER MEDIAFIRE-STYLE DOWNLOAD PAGE */}
-        {!loading && !error && payload && mappedFiles.length > 1 && (
+        {/* MULTI-FILE / FOLDER MEDIAFIRE-STYLE DARK DOWNLOAD PAGE */}
+        {!loading && !error && payload && !payload.requiresPassword && mappedFiles.length > 1 && (
           <div className="space-y-6">
-            {/* Folder / Collection Hero Summary */}
-            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] p-6 sm:p-7 space-y-4">
+            <section className="rounded-2xl border border-slate-800 bg-[#111827] p-6 sm:p-7 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="flex items-start gap-3.5 min-w-0">
-                  <div className="h-12 w-12 rounded-xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <div className="h-12 w-12 rounded-xl bg-blue-950/60 border border-blue-900/50 text-blue-400 flex items-center justify-center shrink-0">
                     <FolderOpen className="h-6 w-6" />
                   </div>
                   <div className="min-w-0">
-                    <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-slate-100 break-words">
+                    <h1 className="font-display text-xl sm:text-2xl font-bold text-white break-words">
                       {payload.title}
                     </h1>
-                    <p className="mt-1 text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums">
-                      {mappedFiles.length} files · {formatBytes(totalSize)} ·{' '}
-                      {payload.permission === 'download' ? 'View & Download' : 'View Only'}
+                    <p className="mt-1 text-xs sm:text-sm text-slate-400 tabular-nums">
+                      {mappedFiles.length} files · {formatBytes(totalSize)} · Uploaded{' '}
+                      {formatFullDate(payload.createdAt || payload.updatedAt)}
                       {payload.expiresAt ? ` · Expires ${formatFullDate(payload.expiresAt)}` : ''}
                     </p>
                   </div>
@@ -504,11 +633,21 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                 <div className="flex flex-wrap items-center gap-2.5 shrink-0">
                   <button
                     type="button"
+                    onClick={() => setShowFolderQr((v) => !v)}
+                    aria-label="Toggle QR code"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors"
+                  >
+                    <QrCode className="h-4 w-4" />
+                    QR
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={handleCopyLink}
-                    className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                    className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors"
                   >
                     {copiedLink ? (
-                      <Check className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                      <Check className="h-4 w-4 text-emerald-400" />
                     ) : (
                       <Copy className="h-4 w-4" />
                     )}
@@ -520,7 +659,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                       type="button"
                       disabled={Boolean(zipProgress || activeDownload)}
                       onClick={handleDownloadZip}
-                      className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 text-sm font-semibold transition-colors disabled:opacity-75"
+                      className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white px-5 py-2.5 text-sm font-semibold transition-colors disabled:opacity-75"
                     >
                       {zipProgress ? (
                         <>
@@ -544,7 +683,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                       )}
                     </button>
                   ) : (
-                    <div className="min-h-[44px] inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="min-h-[44px] inline-flex items-center gap-2 rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-400">
                       <Lock className="h-4 w-4" />
                       Downloads disabled by owner
                     </div>
@@ -552,17 +691,35 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                 </div>
               </div>
 
+              {showFolderQr && (
+                <div className="flex flex-col sm:flex-row items-center gap-4 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+                  <div className="rounded-xl bg-white p-2.5 shrink-0">
+                    <QRCodeSVG
+                      value={shareUrl}
+                      size={96}
+                      bgColor="#ffffff"
+                      fgColor="#090d16"
+                      level="M"
+                    />
+                  </div>
+                  <div className="text-center sm:text-left min-w-0">
+                    <p className="text-sm font-semibold text-white">Scan to open folder on mobile</p>
+                    <p className="mt-1 text-xs font-mono text-slate-400 break-all">{shareUrl}</p>
+                  </div>
+                </div>
+              )}
+
               {zipProgress && (
                 <div>
-                  <div className="flex items-center justify-between text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums mb-1.5">
+                  <div className="flex items-center justify-between text-xs font-mono text-slate-400 tabular-nums mb-1.5">
                     <span>
                       Archiving {zipProgress.completedFiles} of {zipProgress.totalFiles} files...
                     </span>
                     <span>{zipPct}%</span>
                   </div>
-                  <div className="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
                     <div
-                      className="h-full w-full bg-blue-600 origin-left transition-transform duration-150"
+                      className="h-full w-full bg-blue-500 origin-left transition-transform duration-150"
                       style={{
                         transform: `scaleX(${Math.max(
                           0.04,
@@ -575,7 +732,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
               )}
 
               {downloadError && (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-xs text-red-700 dark:text-red-300">
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-red-900/60 bg-red-950/40 px-4 py-3 text-xs text-red-300">
                   <span className="flex items-center gap-2">
                     <AlertCircle className="h-4 w-4 shrink-0" />
                     {downloadError}
@@ -592,9 +749,9 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
             </section>
 
             {/* Shared Folder File List */}
-            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
-              <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+            <section className="rounded-2xl border border-slate-800 bg-[#111827] overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs font-medium text-slate-400 tabular-nums">
                   {filteredFiles.length} of {mappedFiles.length} files shown
                 </p>
                 {mappedFiles.length > 6 && (
@@ -605,13 +762,13 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                       value={fileQuery}
                       onChange={(e) => setFileQuery(e.target.value)}
                       placeholder="Filter files..."
-                      className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 pl-8 pr-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                      className="w-full rounded-xl border border-slate-700 bg-slate-900/70 pl-8 pr-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
                     />
                   </div>
                 )}
               </div>
 
-              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+              <div className="divide-y divide-slate-800">
                 {filteredFiles.map((file) => {
                   const origIdx = mappedFiles.findIndex((f) => f.id === file.id);
                   const canPreview = getPreviewKind(file) !== 'unsupported';
@@ -629,7 +786,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                   return (
                     <div
                       key={file.id}
-                      className="px-5 py-3.5 hover:bg-slate-50/70 dark:hover:bg-slate-900/40 transition-colors"
+                      className="px-5 py-3.5 hover:bg-slate-900/45 transition-colors"
                     >
                       <div className="flex items-center justify-between gap-3">
                         <button
@@ -639,10 +796,10 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                         >
                           <FileThumbnail file={file} size="sm" publicShareToken={shareToken} />
                           <div className="min-w-0">
-                            <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                            <p className="text-sm font-medium text-slate-100 truncate">
                               {file.name}
                             </p>
-                            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                            <p className="mt-0.5 text-xs text-slate-400 font-mono tabular-nums">
                               {formatBytes(file.size)}
                               {file.extension ? ` · ${file.extension.toUpperCase()}` : ''}
                             </p>
@@ -655,7 +812,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                               type="button"
                               onClick={() => setPreviewIndex(origIdx >= 0 ? origIdx : 0)}
                               aria-label={`Preview ${file.name}`}
-                              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 transition-colors"
                             >
                               <Eye className="h-3.5 w-3.5" />
                               <span className="hidden sm:inline">Preview</span>
@@ -676,7 +833,7 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
                                 )
                               }
                               aria-label={`Download ${file.name}`}
-                              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white px-3.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-70"
+                              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white px-3.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-70"
                             >
                               {isDownloadingThis ? (
                                 <>
@@ -701,9 +858,9 @@ export function PublicShareView({ shareToken, onGoHome }: PublicShareViewProps) 
 
                       {isDownloadingThis && (
                         <div className="mt-2.5">
-                          <div className="h-1 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                          <div className="h-1 w-full rounded-full bg-slate-800 overflow-hidden">
                             <div
-                              className="h-full w-full bg-blue-600 origin-left transition-transform duration-150"
+                              className="h-full w-full bg-blue-500 origin-left transition-transform duration-150"
                               style={{
                                 transform: `scaleX(${Math.max(
                                   0.03,

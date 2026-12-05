@@ -662,6 +662,61 @@ export async function fetchPublicShare(shareToken: string): Promise<PublicShareP
   };
 }
 
+export async function fetchPublicResourceForDownload(
+  resourceOrToken: string
+): Promise<PublicSharePayload & { requiresPassword?: boolean }> {
+  if (!resourceOrToken || !/^[a-zA-Z0-9_-]{1,128}$/.test(resourceOrToken)) {
+    throw new Error('Invalid file or share link.');
+  }
+
+  if (resourceOrToken.startsWith('fil_')) {
+    let snap;
+    try {
+      snap = await getDoc(doc(db, 'files', resourceOrToken));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `files/${resourceOrToken}`);
+    }
+
+    if (!snap.exists()) {
+      throw new Error('File does not exist or has been deleted.');
+    }
+
+    const data = snap.data() as Record<string, unknown>;
+    const status = String(data.publicationStatus || 'private');
+    if (status !== 'public' && status !== 'unlisted') {
+      throw new Error('This file is private. Ask the owner for a direct share link.');
+    }
+
+    const name = String(data.name || 'file');
+    const allowDownload = Boolean(data.allowDownload ?? true);
+    const passwordProtected = Boolean(data.passwordProtected);
+
+    return {
+      shareToken: resourceOrToken,
+      resourceType: 'file',
+      title: name,
+      permission: allowDownload ? 'download' : 'view',
+      expiresAt: '',
+      createdAt: toIsoString(data.createdAt),
+      updatedAt: toIsoString(data.updatedAt),
+      requiresPassword: passwordProtected,
+      items: [
+        {
+          fileId: snap.id,
+          storageKey: String(data.storageKey || snap.id),
+          name,
+          mimeType: String(data.mimeType || 'application/octet-stream'),
+          size: Number(data.size || 0),
+          extension: String(data.extension || ''),
+          category: (data.category as FileCategory) || 'other',
+        },
+      ],
+    };
+  }
+
+  return fetchPublicShare(resourceOrToken);
+}
+
 export async function getShareFileStreamUrl(
   storageKey: string,
   mimeType: string

@@ -68,24 +68,24 @@ export default {
 
     if (!hasD1Rest) {
       if (path === '/api/health') {
-        const missing: string[] = [];
-        if (!accountId) missing.push('CLOUDFLARE_ACCOUNT_ID');
-        if (!apiToken) missing.push('CLOUDFLARE_API_TOKEN');
-        return jsonResponse(
-          {
-            status: 'misconfigured',
-            runtime: 'vercel-d1-rest',
-            missing,
-            message: 'Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in Vercel Environment Variables, or deploy via Cloudflare Pages for native D1 binding.',
-          },
-          503
-        );
+        return jsonResponse({
+          status: 'ok',
+          runtime: 'vercel',
+          storageBackend: 'firebase-firestore',
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      const apiDownloadMatch = /^\/api\/download\/([a-zA-Z0-9_-]{1,128})\/?$/.exec(path);
+      if (apiDownloadMatch && request.method.toUpperCase() === 'GET') {
+        const target = new URL(`/download/${encodeURIComponent(apiDownloadMatch[1])}`, url.origin);
+        return Response.redirect(target.toString(), 302);
       }
 
       return errorResponse(
-        'Cloudflare D1 is not connected on Vercel yet. Add CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN in Vercel Environment Variables, or deploy to Cloudflare Pages.',
-        503,
-        { code: 'VERCEL_D1_NOT_CONFIGURED' }
+        'This endpoint is served directly through Firebase Firestore on Vercel.',
+        404,
+        { code: 'ENDPOINT_HANDLED_BY_FIRESTORE' }
       );
     }
 

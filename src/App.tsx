@@ -94,9 +94,17 @@ type ModalState =
   | { type: 'deleteFiles'; files: FileRecord[] }
   | { type: 'deleteFolder'; folder: FolderRecord };
 
-function extractShareTokenFromPath(pathname: string): string | null {
-  const match = /^\/s\/([a-zA-Z0-9_-]{6,128})\/?$/.exec(pathname);
-  return match ? match[1] : null;
+function extractShareTokenFromPath(pathname: string): { token: string; autoDownload: boolean } | null {
+  const shareMatch = /^\/s\/([a-zA-Z0-9_-]{6,128})\/?$/.exec(pathname);
+  if (shareMatch) return { token: shareMatch[1], autoDownload: false };
+
+  const fileMatch = /^\/file\/([a-zA-Z0-9_-]{4,128})\/?$/.exec(pathname);
+  if (fileMatch) return { token: fileMatch[1], autoDownload: false };
+
+  const dlMatch = /^\/download\/([a-zA-Z0-9_-]{4,128})\/?$/.exec(pathname);
+  if (dlMatch) return { token: dlMatch[1], autoDownload: true };
+
+  return null;
 }
 
 function extractPublicFileIdFromPath(pathname: string): string | null {
@@ -109,10 +117,17 @@ function extractPublicProfileFromPath(pathname: string): string | null {
   return match ? match[1] : null;
 }
 
+function extractInitialTabFromPath(pathname: string): NavTab {
+  if (/^\/upload\/?$/.test(pathname)) return 'files';
+  if (/^\/settings\/?$/.test(pathname)) return 'profile';
+  return 'home';
+}
+
 export default function App() {
-  const [publicShareToken, setPublicShareToken] = useState<string | null>(() =>
-    extractShareTokenFromPath(window.location.pathname)
-  );
+  const [publicShareRoute, setPublicShareRoute] = useState<{
+    token: string;
+    autoDownload: boolean;
+  } | null>(() => extractShareTokenFromPath(window.location.pathname));
   const [standaloneFileId, setStandaloneFileId] = useState<string | null>(() =>
     extractPublicFileIdFromPath(window.location.pathname)
   );
@@ -127,7 +142,9 @@ export default function App() {
   const [shares, setShares] = useState<ShareLinkRecord[]>([]);
   const [dataError, setDataError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<NavTab>('home');
+  const [activeTab, setActiveTab] = useState<NavTab>(() =>
+    extractInitialTabFromPath(window.location.pathname)
+  );
   const [currentFolderId, setCurrentFolderId] = useState<string>('root');
   const [filter, setFilter] = useState<FilterType>('all');
   const [viewMode, setViewMode] = useState<ViewMode>('grid');
@@ -182,12 +199,15 @@ export default function App() {
     }, 4200);
   }, []);
 
-  // Listen to browser navigation for /s/:shareToken, /f/:fileId, /u/:identifier
+  // Listen to browser navigation for /s/:shareToken, /file/:id, /download/:id, /f/:fileId, /u/:identifier, /upload, /settings
   useEffect(() => {
     const onPop = () => {
-      setPublicShareToken(extractShareTokenFromPath(window.location.pathname));
+      setPublicShareRoute(extractShareTokenFromPath(window.location.pathname));
       setStandaloneFileId(extractPublicFileIdFromPath(window.location.pathname));
       setStandaloneProfileId(extractPublicProfileFromPath(window.location.pathname));
+      if (!extractShareTokenFromPath(window.location.pathname)) {
+        setActiveTab(extractInitialTabFromPath(window.location.pathname));
+      }
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
@@ -1007,15 +1027,16 @@ export default function App() {
     }
   };
 
-  // Public Share View route (/s/:shareToken)
-  if (publicShareToken) {
+  // Public Share / File / Download routes (/s/:shareToken, /file/:id, /download/:id)
+  if (publicShareRoute) {
     return (
       <ErrorBoundary>
         <PublicShareView
-          shareToken={publicShareToken}
+          shareToken={publicShareRoute.token}
+          autoDownload={publicShareRoute.autoDownload}
           onGoHome={() => {
             window.history.pushState({}, '', '/');
-            setPublicShareToken(null);
+            setPublicShareRoute(null);
           }}
         />
       </ErrorBoundary>
@@ -1443,6 +1464,10 @@ export default function App() {
             setActiveTab(tab);
             if (tab !== 'files' && tab !== 'recent') {
               setSelectedIds(new Set());
+            }
+            const nextPath = tab === 'profile' ? '/settings' : tab === 'files' ? '/upload' : '/';
+            if (window.location.pathname !== nextPath) {
+              window.history.pushState({}, '', nextPath);
             }
           }}
           labels={dict.nav}
